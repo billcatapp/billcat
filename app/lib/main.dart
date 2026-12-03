@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -25,6 +27,14 @@ void main() async {
       authFlowType: AuthFlowType.implicit,
     ),
   );
+  // BillCat Miles shows when each shop last opened the app: refresh the
+  // login once per launch so Supabase records the time. Runs in the
+  // background and ignores failures (e.g. offline), so startup is unchanged.
+  if (Supabase.instance.client.auth.currentSession != null) {
+    unawaited(Supabase.instance.client.auth
+        .refreshSession()
+        .then<void>((_) {}, onError: (_) {}));
+  }
   final currentUser = Supabase.instance.client.auth.currentUser;
   if (currentUser != null) {
     await LocalDbService.initForUser(currentUser.id);
