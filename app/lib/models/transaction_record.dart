@@ -54,6 +54,10 @@ class TransactionRecord {
   final DateTime createdAt;
   final bool synced;
   final String? invoiceNumber;
+  /// Whether this sale counts toward the GST report. False is a bill the
+  /// shop chose not to raise under GST; it is numbered in its own series
+  /// and left out of the return. The money on the bill is unaffected.
+  final bool gstBilled;
 
   const TransactionRecord({
     required this.id,
@@ -68,6 +72,7 @@ class TransactionRecord {
     required this.createdAt,
     this.synced = false,
     this.invoiceNumber,
+    this.gstBilled = true,
   });
 
 
@@ -84,6 +89,7 @@ class TransactionRecord {
     'created_at': createdAt.toIso8601String(),
     'synced': synced ? 1 : 0,
     'invoice_number': invoiceNumber,
+    'gst_billed': gstBilled ? 1 : 0,
   };
 
   factory TransactionRecord.fromMap(Map<String, dynamic> m) {
@@ -101,6 +107,9 @@ class TransactionRecord {
       createdAt: DateTime.parse(m['created_at'] as String),
       synced: (m['synced'] as int) == 1,
       invoiceNumber: m['invoice_number']?.toString(),
+      // Absent on rows written before the column existed: those were all
+      // GST bills.
+      gstBilled: ((m['gst_billed'] as num?)?.toInt() ?? 1) != 0,
     );
   }
 }

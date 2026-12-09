@@ -80,6 +80,7 @@ class ConnectivityService extends ChangeNotifier {
               'price': p.price,
               'buying_price': p.buyingPrice,
               'tax_percent': p.taxPercent,
+              'hsn': p.hsn,
               'category': p.category,
               'emoji': p.emoji,
               'sku': p.sku,
@@ -120,6 +121,7 @@ class ConnectivityService extends ChangeNotifier {
                   // Legacy bills never got a number: keep the id slice
                   // the app already displays for them.
                   : t.id.replaceAll('-', '').substring(0, 6).toUpperCase(),
+              'gst_billed': t.gstBilled,
             }).toList(),
           );
           for (final t in unsyncedTx) {
@@ -221,8 +223,12 @@ class ConnectivityService extends ChangeNotifier {
               'product_name': p.productName,
               'qty': p.qty,
               'unit_cost': p.unitCost,
+              'tax_percent': p.taxPercent,
+              'in_gst_report': p.inGstReport,
+              'taxable_value': p.taxableValue,
               'amount': p.amount,
               'source': p.source,
+              'invoice_no': p.invoiceNo,
               'purchase_date': p.purchaseDate.toIso8601String(),
               'created_at': p.createdAt.toIso8601String(),
             }).toList(),
@@ -297,6 +303,7 @@ class ConnectivityService extends ChangeNotifier {
                 'price': (r['price'] as num).toDouble(),
                 'buying_price': (r['buying_price'] as num?)?.toDouble() ?? 0.0,
                 'tax_percent': (r['tax_percent'] as num?)?.toDouble() ?? 0.0,
+                'hsn': (r['hsn'] as String?) ?? '',
                 'category': r['category'],
                 'emoji': r['emoji'],
                 'sku': r['sku'],
@@ -323,6 +330,9 @@ class ConnectivityService extends ChangeNotifier {
                 // number, so synced bills fell back to an id slice and the
                 // same bill showed different numbers on each device.
                 invoiceNumber: r['invoice_number'] as String?,
+                // Null when the column is absent because add_gst_billed.sql
+                // has not been run: those bills are GST bills.
+                gstBilled: r['gst_billed'] != false,
                 customerName: r['customer_name'],
                 customerPhone: r['customer_phone'],
                 items: (r['items'] as List)
@@ -394,8 +404,12 @@ class ConnectivityService extends ChangeNotifier {
                 productName: (r['product_name'] as String?) ?? '',
                 qty: (r['qty'] as num?)?.toInt() ?? 0,
                 unitCost: (r['unit_cost'] as num?)?.toDouble() ?? 0,
+                taxPercent: (r['tax_percent'] as num?)?.toDouble() ?? 0,
+                inGstReport: (r['in_gst_report'] as bool?) ?? true,
+                taxableValue: (r['taxable_value'] as num?)?.toDouble() ?? 0,
                 amount: (r['amount'] as num?)?.toDouble() ?? 0,
                 source: (r['source'] as String?) ?? 'product',
+                invoiceNo: (r['invoice_no'] as String?) ?? '',
                 purchaseDate: DateTime.parse(r['purchase_date']),
                 createdAt: DateTime.parse(r['created_at']),
                 synced: true,

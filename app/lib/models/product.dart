@@ -73,6 +73,7 @@ class Product {
   final double price;
   final double buyingPrice;
   final double taxPercent;
+  final String hsn;
   final String category;
   final String emoji;
   final String sku;
@@ -90,6 +91,7 @@ class Product {
     required this.price,
     this.buyingPrice = 0.0,
     this.taxPercent = 0.0,
+    this.hsn = '',
     required this.category,
     required this.emoji,
     required this.sku,
@@ -110,6 +112,7 @@ class Product {
     'price': price,
     'buying_price': buyingPrice,
     'tax_percent': taxPercent,
+    'hsn': hsn,
     'category': category,
     'emoji': emoji,
     'sku': sku,
@@ -129,6 +132,7 @@ class Product {
     price: (m['price'] as num).toDouble(),
     buyingPrice: (m['buying_price'] as num?)?.toDouble() ?? 0.0,
     taxPercent: (m['tax_percent'] as num?)?.toDouble() ?? 0.0,
+    hsn: (m['hsn'] as String?) ?? '',
     category: m['category'] as String,
     emoji: m['emoji'] as String,
     sku: m['sku'] as String,
@@ -145,7 +149,7 @@ class Product {
 
   Product copyWith({int? stock, String? barcodeNo, String? supplier, DateTime? purchaseDate, List<ProductVariant>? variants}) => Product(
     id: id, name: name, price: price, buyingPrice: buyingPrice,
-    taxPercent: taxPercent, category: category,
+    taxPercent: taxPercent, hsn: hsn, category: category,
     emoji: emoji, sku: sku, stock: stock ?? this.stock,
     description: description, unit: unit,
     barcodeNo: barcodeNo ?? this.barcodeNo,

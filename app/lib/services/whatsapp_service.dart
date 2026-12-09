@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class WhatsAppService {
@@ -23,8 +24,39 @@ class WhatsAppService {
   /// outside the 24-hour customer-service window; a free-form document message
   /// cannot, so a walk-in customer who never messaged the shop only ever
   /// receives a template.
-  static const _templateName = 'invoice_receipts';
+  /// Two templates, identical but for the group button. A shop with no group
+  /// link gets the plain one, so it never shows a button leading nowhere. Both
+  /// carry a dynamic "View Bill" URL button at index 0; the group template adds
+  /// "Join Whatsapp Group" at index 1. Must match the names in the
+  /// whatsapp-send edge function.
+  static const _templateName = 'billcat_invoice';
+  static const _templateNameGroup = 'billcat_invoice_and_group';
   static const _templateLanguage = 'en';
+
+  /// The slug the website resolves an invoice by: the last path segment of the
+  /// link the caller already builds. A dynamic button must always carry a
+  /// parameter, so an unusable link falls back to 'none'.
+  static String invoiceSlugFrom(String link) {
+    final path = link.trim().split('?').first.replaceAll(RegExp(r'/+$'), '');
+    const marker = '/invoices/';
+    final at = path.lastIndexOf(marker);
+    if (at < 0) return 'none';
+    final slug = path.substring(at + marker.length);
+    return RegExp(r'^[A-Za-z0-9]{6,64}$').hasMatch(slug) ? slug : 'none';
+  }
+
+  /// Meta forbids chat.whatsapp.com in a URL button, so the button points at
+  /// billcat.in/g/<code> and the site redirects. Only the code travels.
+  /// A shop with no group sends 'none', which billcat.in sends to the homepage:
+  /// a dynamic button must always carry a parameter, and an empty one is
+  /// rejected (error 132018), which would stop the bill.
+  static String groupCodeFrom(String link) {
+    final cleaned = link.trim();
+    if (cleaned.isEmpty) return 'none';
+    final code = RegExp(r'[A-Za-z0-9]{6,}\s*$').firstMatch(
+        cleaned.split('?').first.replaceAll(RegExp(r'/+$'), ''));
+    return code == null ? 'none' : code.group(0)!.trim();
+  }
 
   /// BillCat's own relay, used by shops that have not brought their own Meta
   /// number. The WhatsApp token stays on the server: anything shipped in the
@@ -284,12 +316,19 @@ class WhatsAppService {
     /// no existing caller changes behaviour.
     String paymentStatus = 'Paid',
     String dialCode = '91',
+    /// The shop's WhatsApp group invite link, as pasted in Settings. Empty is
+    /// fine — it becomes the 'none' code.
+    String groupLink = '',
   }) async {
     lastError = null;
     final phone = _normalize(toPhone);
     if (phone.isEmpty) return false;
 
     if (!isConfigured) {
+      final code = groupCodeFrom(groupLink);
+      debugPrint('[WA] relay send -> template='
+          '${code == 'none' ? _templateName : _templateNameGroup} '
+          'group="$code" invoice="${invoiceSlugFrom(invoiceLink)}"');
       return _sendViaRelay({
         'toPhone': toPhone,
         'dialCode': dialCode,
@@ -300,11 +339,17 @@ class WhatsAppService {
         'amount': amount,
         'date': date,
         'docType': docType,
+        'groupLink': groupLink,
+        'invoiceSlug': invoiceSlugFrom(invoiceLink),
       });
     }
 
     final mediaId = await uploadPdf(pdfBytes, '$docType-$invoiceNo.pdf');
     if (mediaId == null) return false;
+
+    // Which template to send: the group one only when this shop set a link.
+    final groupCode = groupCodeFrom(groupLink);
+    final hasGroup = groupCode != 'none';
 
     // The approved template carries neither [invoiceLink] nor [paymentStatus];
     // the PDF is the header and the six body values follow {{1}}..{{6}} in
@@ -314,7 +359,7 @@ class WhatsAppService {
       'to': phone,
       'type': 'template',
       'template': {
-        'name': _templateName,
+        'name': hasGroup ? _templateNameGroup : _templateName,
         'language': {'code': _templateLanguage},
         'components': [
           {
@@ -343,6 +388,21 @@ class WhatsAppService {
               {'type': 'text', 'text': _param(date, fallback: '-')},
             ],
           },
+          {
+            'type': 'button',
+            'sub_type': 'url',
+            'index': '0',
+            'parameters': [
+              {'type': 'text', 'text': invoiceSlugFrom(invoiceLink)},
+            ],
+          },
+          if (hasGroup)
+            {
+              'type': 'button',
+              'sub_type': 'url',
+              'index': '1',
+              'parameters': [{'type': 'text', 'text': groupCode}],
+            },
         ],
       },
     });

@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import 'dart:io';
 import 'dart:math' show max, Random;
 import 'dart:typed_data';
+import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -219,6 +220,14 @@ class _BillingScreenState extends State<BillingScreen> {
   final _customerPhoneFocus = FocusNode();
   final _addCustomerFocus = FocusNode();
   final _discountFocus = FocusNode();
+  final _roundCtrl = TextEditingController();
+  final _roundFocus = FocusNode();
+  // The round-off box is hidden behind a pencil: an empty field sitting in
+  // the totals card every sale made it look busy for something used rarely.
+  bool _roundEditing = false;
+  // Lets Cmd/Ctrl+D open the discount box, whose open/closed state is private
+  // to the widget.
+  final _discountToggleKey = GlobalKey<_DiscountToggleState>();
 
   // Dynamic categories (user can add more)
   List<String> _userCategories = [];
@@ -288,6 +297,7 @@ class _BillingScreenState extends State<BillingScreen> {
   String _storePhone = '';
   String _storeEmail = '';
   String _storeGstin = '';
+  static const String _supportPhone = '+91 96593 94812';
   String _logoPath = '';
   String _logoUrl  = '';
   String _receiptFooter = 'Thank you for your purchase!';
@@ -303,6 +313,10 @@ class _BillingScreenState extends State<BillingScreen> {
   String _printOrientation = 'Portrait';
   String _storeTerms = 'Payment due within 30 days. Goods once sold will not be taken back.';
   String _storeUpiId = '';
+  // The shop's saved UPI IDs, and whether the chosen one prints as a QR on
+  // the bill. Empty choice = no QR, which the receipt already honours.
+  List<String> _upiIds = [];
+  bool _printUpiQr = true;
   String _branchNumber = '01';
 
   // Printer state
@@ -386,6 +400,15 @@ class _BillingScreenState extends State<BillingScreen> {
   // Settings panel
   bool _showSettings = false;
   bool _isPrinting = false;
+  // True while the Print Bill sheet is up. CallbackShortcuts inside the
+  // dialog only fires when focus is inside it, and focus can still be on the
+  // scan box behind — so Enter is swallowed here instead, where it cannot be
+  // missed. A scanner ends every scan with Enter.
+  bool _printBillDialogOpen = false;
+  // Same for the Confirm Payment sheet: nothing may close a bill from the
+  // keyboard. A scanner ends every scan with Enter, and this sheet now also
+  // carries the GST bill switch, which must be set before confirming.
+  bool _closeBillDialogOpen = false;
   Timer? _printSafetyTimer;
   bool _addingCustomProduct = false;
   final _customNameCtrl = TextEditingController();
@@ -409,6 +432,11 @@ class _BillingScreenState extends State<BillingScreen> {
   String _editStorePhone = '';
   String _editStoreEmail = '';
   String _editStoreGstin = '';
+  // Business details the Windows Profile page carries that this app did not
+  // store before.
+  String _ownerName = '', _nationality = 'India', _city = '', _pincode = '', _stateName = '';
+  String _editOwnerName = '', _editNationality = 'India', _editCity = '',
+      _editPincode = '', _editStateName = '';
   String _editInvoiceLayout = 'Classic';
   String _editPrintOrientation = 'Portrait';
   String _editPrinterTab = 'Regular';
@@ -427,6 +455,36 @@ class _BillingScreenState extends State<BillingScreen> {
   String _waAccessToken = '';
   String _editWaPhoneNumberId = '';
   String _editWaAccessToken = '';
+  // Shop's own WhatsApp group invite link, shown as a button on e-bills.
+  String _waGroupLink = '';
+  String _editWaGroupLink = '';
+
+  // Bulk Add draft. Held on the State, not inside the dialog, so closing the
+  // sheet and going back to Billing does not throw away half-typed stock.
+  // Cleared once the batch is saved.
+  // Stands in for "no dealer matched" so the suggestion popup stays open on
+  // its "Add new dealer" row. Never reaches the field.
+  static const String _kAddDealerOnly = '\u0000add-dealer';
+  final _bulkDealerFocus = FocusNode();
+  // ── GST page ──
+  String _gstPeriod = 'month'; // 'month' | 'last' | 'custom'
+  DateTimeRange? _gstCustomRange;
+  String _gstTab = 'sales'; // 'sales' | 'purchase'
+  final _gstSearchCtrl = TextEditingController();
+  String _gstSearch = '';
+  List<TransactionRecord> _gstTx = const [];
+  List<DealerPurchase> _gstPurchases = const [];
+  bool _gstLoading = false;
+  final List<_BulkAddRow> _bulkRows = [];
+  // Teardown deferred from a closed Bulk Add sheet. showDialog's future
+  // resolves the instant Navigator.pop runs, while the dialog is still
+  // painting its exit animation, so disposing a controller there is
+  // disposing one the fields are about to read. These are freed when the
+  // sheet next opens, and at the latest when the screen is disposed.
+  final List<void Function()> _bulkPendingDispose = [];
+  final TextEditingController _bulkDealerCtrl = TextEditingController();
+  final TextEditingController _bulkInvoiceCtrl = TextEditingController();
+  DateTime? _bulkPurchaseDate;
 
 
   List<Product> get _filteredProducts {
@@ -534,6 +592,20 @@ class _BillingScreenState extends State<BillingScreen> {
       _lastPrintToPrinter = (s['print_to_printer'] ?? '0') == '1';
       _lastPrintWhatsApp = (s['print_via_whatsapp'] ?? '0') == '1';
       _storeUpiId = s['store_upi_id'] ?? _storeUpiId;
+      _ownerName   = s['owner_name']  ?? _ownerName;
+      _nationality = s['nationality'] ?? _nationality;
+      _city        = s['city']        ?? _city;
+      _pincode     = s['pincode']     ?? _pincode;
+      _stateName   = s['state_name']  ?? _stateName;
+      _printUpiQr = (s['print_upi_qr'] ?? '1') == '1';
+      try {
+        final raw = s['upi_ids'] ?? '';
+        _upiIds = raw.isEmpty
+            ? []
+            : List<String>.from(dart_convert.jsonDecode(raw) as List);
+      } catch (_) {
+        _upiIds = [];
+      }
       _branchNumber = s['branch_number'] ?? _branchNumber;
       _ownerPasscode    = s['owner_passcode'] ?? '';
       _ownerLockEnabled = (s['owner_lock_enabled'] ?? '0') == '1';
@@ -543,8 +615,10 @@ class _BillingScreenState extends State<BillingScreen> {
       _waUseApi = (s['wa_enabled'] ?? '1') == '1';
       _waPhoneNumberId = s['wa_phone_number_id'] ?? '';
       _waAccessToken = s['wa_access_token'] ?? '';
+      _waGroupLink = s['wa_group_link'] ?? '';
       _editWaPhoneNumberId = _waPhoneNumberId;
       _editWaAccessToken = _waAccessToken;
+      _editWaGroupLink = _waGroupLink;
     });
     // Device-local barcode config (printer name + label size) — overrides the
     // synced values so each machine keeps its own printer without clashing.
@@ -878,6 +952,18 @@ class _BillingScreenState extends State<BillingScreen> {
     }
     _quoteCustomerCtrl.dispose();
     _quotePhoneCtrl.dispose();
+    _drainBulkDisposals();
+    _bulkDealerFocus.dispose();
+    _settingsSearchCtrl.dispose();
+    _pBizCtrl.dispose(); _pOwnerCtrl.dispose(); _pPhoneCtrl.dispose();
+    _pEmailCtrl.dispose(); _pAddrCtrl.dispose(); _pCityCtrl.dispose();
+    _pPinCtrl.dispose(); _pGstinCtrl.dispose();
+    _gstSearchCtrl.dispose();
+    for (final r in _bulkRows) {
+      r.dispose();
+    }
+    _bulkDealerCtrl.dispose();
+    _bulkInvoiceCtrl.dispose();
     _hybridCashCtrl.dispose();
     _hybridUpiCtrl.dispose();
     _hybridCashFocus.dispose();
@@ -886,6 +972,8 @@ class _BillingScreenState extends State<BillingScreen> {
     _customerPhoneFocus.dispose();
     _addCustomerFocus.dispose();
     _discountFocus.dispose();
+    _roundCtrl.dispose();
+    _roundFocus.dispose();
     _customNameCtrl.dispose();
     _customPriceCtrl.dispose();
     _customNameFocus.dispose();
@@ -1202,6 +1290,25 @@ class _BillingScreenState extends State<BillingScreen> {
           ],
           // Print Barcodes (Inventory tab) or Printer (other tabs)
           if (_selectedTab == 2) ...[
+            GestureDetector(
+              onTap: _showBulkAddDialog,
+              child: Container(
+                height: 36,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.playlist_add_rounded, color: AppColors.textDark, size: 16),
+                  const SizedBox(width: 7),
+                  Text('Bulk Add',
+                      style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.textDark)),
+                ]),
+              ),
+            ),
+            const SizedBox(width: 8),
             GestureDetector(
               onTap: () {
                 _bulkPrintQtys = { for (final p in _products) p.id: p.stock > 0 ? p.stock : 1 };
@@ -2469,6 +2576,7 @@ class _BillingScreenState extends State<BillingScreen> {
           _selectedTab = 4;
           _utilitiesView = value;
         });
+        if (value == 'GST') _loadGstPeriod();
       },
       itemBuilder: (_) => [
         'Quotation',
@@ -3083,6 +3191,9 @@ class _BillingScreenState extends State<BillingScreen> {
                             fontWeight: FontWeight.w700,
                             color: AppColors.primary,
                             letterSpacing: 1.5))),
+                // Empty, but kept: it holds the header in line with the
+                // per-row x buttons below. CLEAR BILL further down the panel
+                // is the way to wipe a bill.
                 const SizedBox(width: 28),
               ],
             ),
@@ -3310,21 +3421,38 @@ class _BillingScreenState extends State<BillingScreen> {
           // Discount row
           Row(
             children: [
-              Text('DISCOUNT',
-                  style: GoogleFonts.inter(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                      color: AppColors.textMuted,
-                      letterSpacing: 1.5)),
+              SizedBox(
+                width: 78,
+                child: Text('DISCOUNT',
+                    style: GoogleFonts.inter(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.textMuted,
+                        letterSpacing: 1.5)),
+              ),
               const SizedBox(width: 10),
-              _DiscountToggle(cart: cart, currencySymbol: _currencySymbol, focusNode: _discountFocus),
-              const Spacer(),
-              Text(
-                  '-${_fmtComma(cart.discountAmount)}',
-                  style: GoogleFonts.inter(
-                      fontSize: 13,
-                      color: AppColors.success,
-                      fontWeight: FontWeight.w700)),
+              Flexible(
+                child: _DiscountToggle(
+                    key: _discountToggleKey,
+                    cart: cart,
+                    currencySymbol: _currencySymbol,
+                    focusNode: _discountFocus),
+              ),
+              const SizedBox(width: 8),
+              // Takes what is left rather than sitting after a Spacer: with
+              // the input and APPLY open, a fixed Spacer pushed this past the
+              // edge of the card.
+              Expanded(
+                child: Text(
+                    '-${_fmtComma(cart.discountAmount)}',
+                    textAlign: TextAlign.right,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.inter(
+                        fontSize: 13,
+                        color: AppColors.success,
+                        fontWeight: FontWeight.w700)),
+              ),
             ],
           ),
           const SizedBox(height: 10),
@@ -3332,6 +3460,54 @@ class _BillingScreenState extends State<BillingScreen> {
             _summaryRow('TAX ($_taxLabel $_taxRateDisplay%)', cart.taxAmount),
             const SizedBox(height: 12),
           ],
+          // Round off: type the final amount to take the paise off a bill.
+          // Nothing is rounded unless a figure is typed here.
+          Row(
+            children: [
+              SizedBox(
+                width: 78,
+                child: Text('ROUND OFF',
+                    style: GoogleFonts.inter(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.textMuted,
+                        letterSpacing: 1.5)),
+              ),
+              const SizedBox(width: 10),
+              if (_roundEditing)
+                _roundOffBox(cart)
+              else
+                SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: IconButton(
+                    tooltip: 'Set the final amount',
+                    onPressed: cart.items.isEmpty
+                        ? null
+                        : () {
+                            setState(() => _roundEditing = true);
+                            Future.microtask(() => _roundFocus.requestFocus());
+                          },
+                    icon: const Icon(Icons.edit_outlined, size: 14),
+                    color: AppColors.textMuted,
+                    style: IconButton.styleFrom(
+                        minimumSize: const Size(24, 24),
+                        padding: EdgeInsets.zero),
+                  ),
+                ),
+              const Spacer(),
+              // Always signed and always shown, like the discount above it:
+              // a figure that appears and disappears made the card jump.
+              // A round-off only ever takes money off, so it is never '+'.
+              Text(
+                  '-${_fmtComma(cart.roundOff.abs())}',
+                  style: GoogleFonts.inter(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.success)),
+            ],
+          ),
+          const SizedBox(height: 12),
           const Divider(height: 1, color: AppColors.border),
           const SizedBox(height: 14),
           Row(
@@ -3391,6 +3567,76 @@ class _BillingScreenState extends State<BillingScreen> {
                 fontWeight: FontWeight.w700,
                 color: AppColors.textDark)),
       ],
+    );
+  }
+
+  /// The ROUND OFF entry box: the final amount to charge, e.g. 1040 on a
+  /// 1047.28 bill. Refuses anything above the exact total or at or below
+  /// zero — it only ever brings a bill down.
+  Widget _roundOffBox(CartProvider cart) {
+    final exact = cart.rawTotal;
+    // The cart drops a typed figure once items or the discount change;
+    // clear the box to match, unless the cursor is in it right now.
+    if (cart.roundedTo == null &&
+        _roundCtrl.text.isNotEmpty &&
+        !_roundFocus.hasFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            context.read<CartProvider>().roundedTo == null &&
+            !_roundFocus.hasFocus) {
+          _roundCtrl.clear();
+          setState(() => _roundEditing = false);
+        }
+      });
+    }
+    final text = _roundCtrl.text.trim();
+    final typed = double.tryParse(text);
+    final bad =
+        text.isNotEmpty && (typed == null || typed <= 0 || typed > exact);
+    OutlineInputBorder border(Color c, [double w = 1]) => OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: c, width: w),
+        );
+    return SizedBox(
+      width: 70,
+      height: 28,
+      child: TextField(
+        controller: _roundCtrl,
+        focusNode: _roundFocus,
+        enabled: cart.items.isNotEmpty,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        inputFormatters: [
+          FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}')),
+        ],
+        textAlign: TextAlign.right,
+        style: GoogleFonts.inter(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: AppColors.textDark),
+        onChanged: (v) {
+          final x = double.tryParse(v.trim());
+          cart.setRoundedTotal(x != null && x > 0 && x <= exact ? x : null);
+        },
+        onSubmitted: (_) => _searchFocus.requestFocus(),
+        decoration: InputDecoration(
+          isDense: true,
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          filled: true,
+          fillColor: AppColors.surfaceVariant,
+          hintText: 'final',
+          hintStyle: GoogleFonts.inter(
+              fontSize: 11.5,
+              color: AppColors.textMuted.withValues(alpha: 0.6)),
+          // Flat until you use it: a border at rest made the totals card
+          // look busy next to the discount control.
+          border: border(Colors.transparent),
+          enabledBorder: border(
+              bad ? const Color(0xFFE5484D) : Colors.transparent),
+          focusedBorder:
+              border(bad ? const Color(0xFFE5484D) : AppColors.border),
+        ),
+      ),
     );
   }
 
@@ -3849,7 +4095,8 @@ class _BillingScreenState extends State<BillingScreen> {
       ),
       child: Row(
         children: [
-          _bottomBarBtn(Icons.keyboard_outlined, 'SHORTCUTS'),
+          _bottomBarBtn(Icons.keyboard_outlined, 'SHORTCUTS',
+              onPressed: _showShortcutsDialog),
           const SizedBox(width: 4),
           _bottomBarBtn(Icons.inventory_2_outlined, 'INVENTORY',
               onPressed: () =>
@@ -3865,6 +4112,100 @@ class _BillingScreenState extends State<BillingScreen> {
                   color: AppColors.textMuted.withValues(alpha: 0.7),
                   letterSpacing: 0.5)),
         ],
+      ),
+    );
+  }
+
+
+  /// Every keyboard shortcut the billing screen listens for, in one list.
+  /// The button in the status bar used to do nothing at all.
+  void _showShortcutsDialog() {
+    // Keep this in step with _handleHardwareKey: it is the only place a
+    // shopkeeper can discover these.
+    const rows = <(String, String)>[
+      ('⌘ N', 'Customer name'),
+      ('⌘ D', 'Discount'),
+      ('⌘ =', 'Custom product'),
+      ('⌘ P', 'Next payment method'),
+      ('⌘ B', 'Print bill'),
+      ('⌘ C', 'Paid — close bill'),
+      ('⌥ X', 'Print, then close the bill'),
+      ('⇧ +', 'Custom product'),
+      ('Enter', 'Scanned barcode adds to the cart'),
+    ];
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: SizedBox(
+          width: 420,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 22, 24, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                        color: AppColors.surfaceVariant,
+                        borderRadius: BorderRadius.circular(9)),
+                    child: const Icon(Icons.keyboard_outlined,
+                        size: 18, color: AppColors.primary),
+                  ),
+                  const SizedBox(width: 12),
+                  Text('Keyboard shortcuts',
+                      style: GoogleFonts.manrope(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textDark)),
+                  const Spacer(),
+                  GestureDetector(
+                    onTap: () => Navigator.pop(ctx),
+                    child: const Icon(Icons.close_rounded,
+                        size: 18, color: AppColors.textMuted),
+                  ),
+                ]),
+                const SizedBox(height: 6),
+                Text('On the Billing screen, when no dialog is open.',
+                    style: GoogleFonts.inter(
+                        fontSize: 12, color: AppColors.textMuted)),
+                const SizedBox(height: 16),
+                for (final (keys, what) in rows)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(children: [
+                      Container(
+                        constraints: const BoxConstraints(minWidth: 58),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: AppColors.surfaceVariant,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: AppColors.border),
+                        ),
+                        child: Text(keys,
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.inter(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: AppColors.textDark)),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Text(what,
+                            style: GoogleFonts.inter(
+                                fontSize: 13, color: AppColors.textDark)),
+                      ),
+                    ]),
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -3933,7 +4274,14 @@ class _BillingScreenState extends State<BillingScreen> {
       color: Colors.white,
       onSelected: (value) {
         if (value == 'logout') _confirmLogout(context);
-        if (value == 'profile') _showProfileDialog(email);
+        if (value == 'profile') {
+          _openSettings();
+          setState(() => _settingsPage = 'Profile');
+        }
+        if (value == 'support') {
+          Clipboard.setData(ClipboardData(text: _supportPhone));
+          _showToast('Support number $_supportPhone copied');
+        }
       },
       itemBuilder: (_) => [
         // Header — non-interactive user info
@@ -3951,20 +4299,29 @@ class _BillingScreenState extends State<BillingScreen> {
                     color: AppColors.primary,
                     shape: BoxShape.circle,
                   ),
-                  child: Center(
-                    child: Text(initials,
-                        style: GoogleFonts.manrope(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.white)),
-                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: _logoPath.isNotEmpty && File(_logoPath).existsSync()
+                      ? Image.file(File(_logoPath),
+                          width: 36, height: 36, fit: BoxFit.cover)
+                      : Center(
+                          child: Text(initials,
+                              style: GoogleFonts.manrope(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white)),
+                        ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('My Account',
+                      Text(
+                          _storeName.trim().isEmpty
+                              ? 'My Account'
+                              : _storeName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: GoogleFonts.inter(
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
@@ -3999,6 +4356,33 @@ class _BillingScreenState extends State<BillingScreen> {
             ],
           ),
         ),
+        PopupMenuItem<String>(
+          value: 'support',
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Row(
+            children: [
+              const Icon(Icons.support_agent_rounded,
+                  size: 16, color: AppColors.textMuted),
+              const SizedBox(width: 10),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('Customer Support',
+                      style: GoogleFonts.inter(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: AppColors.textDark)),
+                  Text(_supportPhone,
+                      style: GoogleFonts.inter(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: AppColors.textMuted)),
+                ],
+              ),
+            ],
+          ),
+        ),
         const PopupMenuDivider(height: 1),
         PopupMenuItem<String>(
           value: 'logout',
@@ -4024,13 +4408,17 @@ class _BillingScreenState extends State<BillingScreen> {
           color: AppColors.primary,
           shape: BoxShape.circle,
         ),
-        child: Center(
-          child: Text(initials,
-              style: GoogleFonts.manrope(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white)),
-        ),
+        clipBehavior: Clip.antiAlias,
+        child: _logoPath.isNotEmpty && File(_logoPath).existsSync()
+            ? Image.file(File(_logoPath),
+                width: 36, height: 36, fit: BoxFit.cover)
+            : Center(
+                child: Text(initials,
+                    style: GoogleFonts.manrope(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white)),
+              ),
       ),
     );
   }
@@ -4058,6 +4446,15 @@ class _BillingScreenState extends State<BillingScreen> {
 
   void _showProfileDialog(String email) {
     _editStoreName    = _storeName;
+    _editOwnerName    = _ownerName;
+    _editNationality  = _nationality;
+    _editCity         = _city;
+    _editPincode      = _pincode;
+    _editStateName    = _stateName;
+    _pBizCtrl.text   = _storeName;   _pOwnerCtrl.text = _ownerName;
+    _pPhoneCtrl.text = _storePhone;  _pEmailCtrl.text = _storeEmail;
+    _pAddrCtrl.text  = _storeAddress; _pCityCtrl.text = _city;
+    _pPinCtrl.text   = _pincode;     _pGstinCtrl.text = _storeGstin;
     _editStoreAddress = _storeAddress;
     _editStorePhone   = _storePhone;
     _editStoreEmail   = _storeEmail;
@@ -4401,6 +4798,11 @@ class _BillingScreenState extends State<BillingScreen> {
   void _saveSettings() {
     setState(() {
       _storeName = _editStoreName.trim().isEmpty ? 'BillCat Store' : _editStoreName.trim();
+      _ownerName   = _editOwnerName.trim();
+      _nationality = _editNationality.trim();
+      _city        = _editCity.trim();
+      _pincode     = _editPincode.trim();
+      _stateName   = _editStateName.trim();
       _storeAddress = _editStoreAddress.trim();
       _storePhone = _editStorePhone.trim();
       _storeEmail = _editStoreEmail.trim();
@@ -4423,6 +4825,7 @@ class _BillingScreenState extends State<BillingScreen> {
       _branchNumber = _editBranchNumber.trim().isEmpty ? '01' : _editBranchNumber.trim();
       _waPhoneNumberId = _editWaPhoneNumberId.trim();
       _waAccessToken = _editWaAccessToken.trim();
+      _waGroupLink = _editWaGroupLink.trim();
       _showSettings = false;
     });
     _persistSettings();
@@ -4453,24 +4856,58 @@ class _BillingScreenState extends State<BillingScreen> {
       'logo_url':  _logoUrl,
       'auto_print': _autoPrint ? '1' : '0',
       'store_upi_id': _storeUpiId,
+      'owner_name': _ownerName,
+      'nationality': _nationality,
+      'city': _city,
+      'pincode': _pincode,
+      'state_name': _stateName,
+      'print_upi_qr': _printUpiQr ? '1' : '0',
+      'upi_ids': dart_convert.jsonEncode(_upiIds),
       'branch_number': _branchNumber,
       'wa_use_api': _waUseApi ? '1' : '0',
       'wa_enabled': _waUseApi ? '1' : '0',
       'wa_phone_number_id': _waPhoneNumberId,
       'wa_access_token': _waAccessToken,
+      'wa_group_link': _waGroupLink,
     });
     ConnectivityService.instance.syncNow();
   }
 
+  // Mirrors the Windows v1.27.0 sidebar. Tax and Account are gone: Account
+  // is the block above, and the Tax page was dropped there because Windows
+  // products carry their own GST rate. This app still bills on one
+  // store-wide rate, so that rate is no longer editable here — a deliberate
+  // choice, not an oversight.
   static const _settingsNavItems = [
     (icon: Icons.storefront_outlined,         label: 'General'),
-    (icon: Icons.percent_rounded,             label: 'Tax'),
     (icon: Icons.print_outlined,              label: 'Printer'),
-    (icon: Icons.person_outline_rounded,      label: 'Account'),
     (icon: Icons.shield_outlined,             label: 'Security'),
     (icon: Icons.chat_bubble_outline_rounded, label: 'WhatsApp'),
     (icon: Icons.delete_sweep_outlined,       label: 'Data'),
   ];
+
+  /// Words each page answers to in "Find a setting", beyond its own name.
+  static const _settingsKeywords = {
+    'Profile': 'store name address gstin phone email logo business',
+    'General': 'currency rupee region dial code pdf invoice update version',
+    'Printer': 'print paper receipt thermal a4 layout upi qr',
+    'Security': 'passcode password staff owner lock access',
+    'WhatsApp': 'whatsapp e-bill ebill group invite link',
+    'Data': 'reset delete clear recycle bin data',
+  };
+
+  final _settingsSearchCtrl = TextEditingController();
+  // Profile fields own their controllers: rebuilding the page on every
+  // keystroke made TextFormField(initialValue:) drop characters.
+  final _pBizCtrl = TextEditingController();
+  final _pOwnerCtrl = TextEditingController();
+  final _pPhoneCtrl = TextEditingController();
+  final _pEmailCtrl = TextEditingController();
+  final _pAddrCtrl = TextEditingController();
+  final _pCityCtrl = TextEditingController();
+  final _pPinCtrl = TextEditingController();
+  final _pGstinCtrl = TextEditingController();
+  String _settingsSearch = '';
 
   Widget _buildSettingsPanel() {
     return Container(
@@ -4489,7 +4926,9 @@ class _BillingScreenState extends State<BillingScreen> {
             child: Row(
               children: [
                 TextButton.icon(
-                  onPressed: () => setState(() => _showSettings = false),
+                  // Saves on the way out: without a Done button this is the
+                  // only exit, and it must not discard what was typed.
+                  onPressed: _saveSettings,
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 14),
                   label: Text('Back',
                       style: GoogleFonts.inter(
@@ -4507,17 +4946,9 @@ class _BillingScreenState extends State<BillingScreen> {
                         fontWeight: FontWeight.w700,
                         color: const Color(0xFF1D1D1F))),
                 const Spacer(),
-                FilledButton(
-                  onPressed: _saveSettings,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                  ),
-                  child: Text('Done',
-                      style: GoogleFonts.inter(
-                          fontSize: 13, fontWeight: FontWeight.w600)),
-                ),
+                // No Done button, as on Windows. Back saves, so the two
+                // Spacers still need something to balance against.
+                const SizedBox(width: 72),
               ],
             ),
           ),
@@ -4544,7 +4975,109 @@ class _BillingScreenState extends State<BillingScreen> {
       padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: _settingsNavItems.map((item) {
+        children: [
+          // Account block, Windows-style: who is signed in, and the way into
+          // the Profile page — it has no row of its own in the list.
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+            onTap: () => setState(() => _settingsPage = 'Profile'),
+            child: Container(
+            margin: const EdgeInsets.only(bottom: 14),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: _settingsPage == 'Profile'
+                  ? AppColors.primary.withValues(alpha: 0.10)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: AppColors.primary,
+                  borderRadius: BorderRadius.circular(19),
+                ),
+                clipBehavior: Clip.antiAlias,
+                alignment: Alignment.center,
+                child: _logoPath.isNotEmpty && File(_logoPath).existsSync()
+                    ? Image.file(File(_logoPath),
+                        width: 38, height: 38, fit: BoxFit.cover)
+                    : Text(
+                        (_storeName.trim().isEmpty
+                                ? 'B'
+                                : _storeName.trim()[0])
+                            .toUpperCase(),
+                        style: GoogleFonts.manrope(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white)),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_storeName.trim().isEmpty ? 'BillCat' : _storeName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: const Color(0xFF1D1D1F))),
+                    Text(SupabaseService.currentUser?.email ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                            fontSize: 11, color: const Color(0xFF8E8E93))),
+                  ],
+                ),
+              ),
+            ]),
+            ),
+            ),
+          ),
+          // Find a setting: filters the pages below by name or keyword.
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: SizedBox(
+              height: 34,
+              child: TextField(
+                controller: _settingsSearchCtrl,
+                onChanged: (v) => setState(() => _settingsSearch = v),
+                style: GoogleFonts.inter(fontSize: 12.5),
+                decoration: InputDecoration(
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  prefixIcon: const Icon(Icons.search, size: 15),
+                  prefixIconConstraints:
+                      const BoxConstraints(minWidth: 30, minHeight: 30),
+                  hintText: 'Find a setting',
+                  hintStyle: GoogleFonts.inter(
+                      fontSize: 12.5, color: const Color(0xFF8E8E93)),
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide:
+                          const BorderSide(color: Color(0xFFD8D8DC))),
+                  enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide:
+                          const BorderSide(color: Color(0xFFD8D8DC))),
+                ),
+              ),
+            ),
+          ),
+          ..._settingsNavItems.where((item) {
+            final q = _settingsSearch.trim().toLowerCase();
+            if (q.isEmpty) return true;
+            return item.label.toLowerCase().contains(q) ||
+                (_settingsKeywords[item.label] ?? '').contains(q);
+          }).map((item) {
           final selected = _settingsPage == item.label;
           return Padding(
             padding: const EdgeInsets.only(bottom: 2),
@@ -4580,7 +5113,8 @@ class _BillingScreenState extends State<BillingScreen> {
               ),
             ),
           );
-        }).toList(),
+          }),
+        ],
       ),
     );
   }
@@ -4589,13 +5123,15 @@ class _BillingScreenState extends State<BillingScreen> {
     if (_settingsPage == 'Printer') return _buildSettingsPrinter();
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 32),
-      child: Center(
+      // Top-left at 1000, as on Windows: centred at 500 left most of the
+      // window empty and squeezed every row.
+      child: Align(
+        alignment: Alignment.topLeft,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 500),
+          constraints: const BoxConstraints(maxWidth: 1000),
           child: switch (_settingsPage) {
+            'Profile'   => _buildSettingsProfile(),
             'General'   => _buildSettingsStore(),
-            'Tax'       => _buildSettingsTax(),
-            'Account'   => _buildSettingsAccount(),
             'Security'  => _buildSettingsSecurity(),
             'WhatsApp'  => _buildSettingsWhatsApp(),
             'Data'      => _buildSettingsData(),
@@ -4781,6 +5317,70 @@ class _BillingScreenState extends State<BillingScreen> {
                 ),
               ),
             ),
+          ),
+        ]),
+        // App — Windows v1.27.0 puts the update check and version here.
+        _settingsSectionHeader('APP'),
+        _settingsCard([
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: Row(children: [
+              const Icon(Icons.system_update_alt_rounded,
+                  size: 20, color: AppColors.textMuted),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Update app',
+                        style: GoogleFonts.inter(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: const Color(0xFF1D1D1F))),
+                    Text('Get the latest BillCat features and fixes',
+                        style: GoogleFonts.inter(
+                            fontSize: 12, color: AppColors.textMuted)),
+                  ],
+                ),
+              ),
+              OutlinedButton(
+                onPressed:
+                    _isCheckingUpdate ? null : _manualCheckForUpdate,
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: Color(0xFFD8D8DC)),
+                  foregroundColor: AppColors.primary,
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 14, vertical: 12),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(9)),
+                ),
+                child: Text(
+                    _isCheckingUpdate ? 'Checking…' : 'Check for updates',
+                    style: GoogleFonts.inter(
+                        fontSize: 13, fontWeight: FontWeight.w600)),
+              ),
+            ]),
+          ),
+          const Divider(height: 1, color: Color(0xFFE5E5EA)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: Row(children: [
+              const Icon(Icons.info_outline_rounded,
+                  size: 20, color: AppColors.textMuted),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text('Version',
+                    style: GoogleFonts.inter(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: const Color(0xFF1D1D1F))),
+              ),
+              Text('v${_appVersion()}',
+                  style: GoogleFonts.inter(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: const Color(0xFF1D1D1F))),
+            ]),
           ),
         ]),
       ],
@@ -6124,6 +6724,357 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   // ── Account ──
+
+  /// Profile — the Windows v1.27.0 layout: an identity card on top, then
+  /// Business details as labelled rows. Sign Out stays here because the
+  /// Account page it used to live on is gone from the sidebar.
+  /// Profile — the Windows v1.27.0 design: an identity card, then one card
+  /// per business detail, each with a coloured icon and its own bordered
+  /// input. Sign Out lives here because the Account page it used to sit on
+  /// is gone from the sidebar.
+  Widget _profileRow(IconData icon, Color tint, String label,
+      TextEditingController controller, ValueChanged<String> onChanged,
+      {String? hint, TextInputType? keyboardType, int maxLines = 1}) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE5E5EA)),
+      ),
+      child: Row(
+        crossAxisAlignment:
+            maxLines > 1 ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+        children: [
+          Padding(
+            padding: EdgeInsets.only(top: maxLines > 1 ? 10 : 0),
+            child: Icon(icon, size: 19, color: tint),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            flex: 2,
+            child: Padding(
+              padding: EdgeInsets.only(top: maxLines > 1 ? 10 : 0),
+              child: Text(label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.inter(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: const Color(0xFF1D1D1F))),
+            ),
+          ),
+          const SizedBox(width: 16),
+          // Proportional, not a fixed 420: the panel is narrower than that
+          // at this window size and the row overflowed by 7px.
+          Expanded(
+            flex: 3,
+            child: TextField(
+              controller: controller,
+              onChanged: onChanged,
+              keyboardType: keyboardType,
+              maxLines: maxLines,
+              style: GoogleFonts.inter(
+                  fontSize: 13.5, color: const Color(0xFF1D1D1F)),
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: hint ?? label,
+                hintStyle: GoogleFonts.inter(
+                    fontSize: 13.5, color: const Color(0xFFB0B0B8)),
+                contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12, vertical: 11),
+                filled: true,
+                fillColor: Colors.white,
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    borderSide: const BorderSide(color: Color(0xFFD8D8DC))),
+                enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    borderSide: const BorderSide(color: Color(0xFFD8D8DC))),
+                focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    borderSide:
+                        const BorderSide(color: AppColors.primary, width: 1.5)),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Countries for the Nationality picker, ISO code first as on Windows.
+  static const _countries = [
+    ('IN', 'India'), ('AE', 'UAE'), ('SA', 'Saudi Arabia'),
+    ('QA', 'Qatar'), ('KW', 'Kuwait'), ('OM', 'Oman'), ('BH', 'Bahrain'),
+    ('SG', 'Singapore'), ('MY', 'Malaysia'), ('LK', 'Sri Lanka'),
+    ('NP', 'Nepal'), ('BD', 'Bangladesh'), ('PK', 'Pakistan'),
+    ('GB', 'United Kingdom'), ('US', 'United States'), ('CA', 'Canada'),
+    ('AU', 'Australia'), ('NZ', 'New Zealand'), ('ZA', 'South Africa'),
+    ('KE', 'Kenya'), ('NG', 'Nigeria'), ('DE', 'Germany'), ('FR', 'France'),
+    ('IT', 'Italy'), ('ES', 'Spain'), ('NL', 'Netherlands'),
+    ('JP', 'Japan'), ('CN', 'China'), ('BR', 'Brazil'),
+  ];
+
+  /// The GST state codes: the first two digits of every GSTIN issued in that
+  /// state. Shown beside the name so the code on a bill can be checked.
+  static const _gstStates = [
+    ('01', 'Jammu & Kashmir'), ('02', 'Himachal Pradesh'), ('03', 'Punjab'),
+    ('04', 'Chandigarh'), ('05', 'Uttarakhand'), ('06', 'Haryana'),
+    ('07', 'Delhi'), ('08', 'Rajasthan'), ('09', 'Uttar Pradesh'),
+    ('10', 'Bihar'), ('11', 'Sikkim'), ('12', 'Arunachal Pradesh'),
+    ('13', 'Nagaland'), ('14', 'Manipur'), ('15', 'Mizoram'),
+    ('16', 'Tripura'), ('17', 'Meghalaya'), ('18', 'Assam'),
+    ('19', 'West Bengal'), ('20', 'Jharkhand'), ('21', 'Odisha'),
+    ('22', 'Chhattisgarh'), ('23', 'Madhya Pradesh'), ('24', 'Gujarat'),
+    ('26', 'Dadra & Nagar Haveli and Daman & Diu'), ('27', 'Maharashtra'),
+    ('29', 'Karnataka'), ('30', 'Goa'), ('31', 'Lakshadweep'),
+    ('32', 'Kerala'), ('33', 'Tamil Nadu'), ('34', 'Puducherry'),
+    ('35', 'Andaman & Nicobar Islands'), ('36', 'Telangana'),
+    ('37', 'Andhra Pradesh'), ('38', 'Ladakh'), ('97', 'Other Territory'),
+  ];
+
+  /// A Profile row whose value is picked from a list rather than typed.
+  Widget _profilePickerRow(IconData icon, Color tint, String label,
+      String value, String hint, List<(String, String)> options,
+      ValueChanged<String> onPicked) {
+    final code = options
+        .where((o) => o.$2.toLowerCase() == value.trim().toLowerCase())
+        .map((o) => o.$1)
+        .firstOrNull;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE5E5EA)),
+      ),
+      child: Row(children: [
+        Icon(icon, size: 19, color: tint),
+        const SizedBox(width: 14),
+        Expanded(
+          flex: 2,
+          child: Text(label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: GoogleFonts.inter(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: const Color(0xFF1D1D1F))),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          flex: 3,
+          child: PopupMenuButton<String>(
+            tooltip: '',
+            position: PopupMenuPosition.under,
+            color: Colors.white,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10)),
+            constraints: const BoxConstraints(maxHeight: 360, minWidth: 320),
+            onSelected: onPicked,
+            itemBuilder: (_) => [
+              for (final (c, nm) in options)
+                PopupMenuItem<String>(
+                  value: nm,
+                  height: 40,
+                  child: Row(children: [
+                    SizedBox(
+                      width: 30,
+                      child: Text(c,
+                          style: GoogleFonts.inter(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textMuted)),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(nm,
+                          style: GoogleFonts.inter(
+                              fontSize: 13,
+                              color: const Color(0xFF1D1D1F))),
+                    ),
+                  ]),
+                ),
+            ],
+            child: Container(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: const Color(0xFFD8D8DC)),
+              ),
+              child: Row(children: [
+                if (code != null) ...[
+                  Text(code,
+                      style: GoogleFonts.inter(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textMuted)),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: Text(value.trim().isEmpty ? hint : value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(
+                          fontSize: 13.5,
+                          color: value.trim().isEmpty
+                              ? const Color(0xFFB0B0B8)
+                              : const Color(0xFF1D1D1F))),
+                ),
+                const Icon(Icons.keyboard_arrow_down_rounded,
+                    size: 18, color: Color(0xFF8E8E93)),
+              ]),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _profileSectionTitle(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(2, 18, 0, 12),
+        child: Text(text,
+            style: GoogleFonts.manrope(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: const Color(0xFF1D1D1F))),
+      );
+
+  Widget _buildSettingsProfile() {
+    final email = SupabaseService.currentUser?.email ?? '';
+    final name =
+        _editStoreName.trim().isEmpty ? 'BillCat' : _editStoreName.trim();
+    const blue = Color(0xFF2563EB);
+    const teal = Color(0xFF0D9488);
+    const violet = Color(0xFF7C3AED);
+    const slate = Color(0xFF475569);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 18),
+          child: Text('Profile',
+              style: GoogleFonts.manrope(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w800,
+                  color: const Color(0xFF1D1D1F))),
+        ),
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFE5E5EA)),
+          ),
+          child: Row(children: [
+            // Tap to change the shop logo — the same file it prints on bills.
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                onTap: () async {
+                  final r = await FilePicker.platform
+                      .pickFiles(type: FileType.image);
+                  final picked = r?.files.single.path;
+                  if (picked == null) return;
+                  final copied =
+                      await LocalDbService.copyImageToAppDir(picked);
+                  setState(() => _editLogoPath = copied);
+                },
+                child: Stack(children: [
+                  Container(
+                    width: 62,
+                    height: 62,
+                    decoration: BoxDecoration(
+                      color: AppColors.primary,
+                      borderRadius: BorderRadius.circular(31),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    alignment: Alignment.center,
+                    child: _editLogoPath.isNotEmpty &&
+                            File(_editLogoPath).existsSync()
+                        ? Image.file(File(_editLogoPath),
+                            width: 62, height: 62, fit: BoxFit.cover)
+                        : Text(name[0].toUpperCase(),
+                            style: GoogleFonts.manrope(
+                                fontSize: 24,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white)),
+                  ),
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: Container(
+                      width: 22,
+                      height: 22,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                        border:
+                            Border.all(color: const Color(0xFFD8D8DC)),
+                      ),
+                      child: const Icon(Icons.edit_outlined,
+                          size: 12, color: Color(0xFF3C3C43)),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+            const SizedBox(width: 18),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.manrope(
+                          fontSize: 21,
+                          fontWeight: FontWeight.w800,
+                          color: const Color(0xFF1D1D1F))),
+                  const SizedBox(height: 3),
+                  Text(email,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(
+                          fontSize: 13.5, color: AppColors.textMuted)),
+                ],
+              ),
+            ),
+          ]),
+        ),
+        _profileSectionTitle('Business details'),
+        _profileRow(Icons.storefront_outlined, blue, 'Business name', _pBizCtrl, (v) => _editStoreName = v),
+        _profileRow(Icons.person_outline_rounded, slate, 'Owner name', _pOwnerCtrl, (v) => _editOwnerName = v),
+        _profilePickerRow(Icons.flag_outlined, violet, 'Nationality',
+            _editNationality, 'Select country', _countries,
+            (v) => setState(() => _editNationality = v)),
+        _profileRow(Icons.phone_outlined, teal, 'Phone number', _pPhoneCtrl, (v) => _editStorePhone = v,
+            keyboardType: TextInputType.phone),
+        _profileRow(Icons.alternate_email_rounded, blue, 'Email', _pEmailCtrl, (v) => _editStoreEmail = v,
+            hint: 'Business email'),
+        _profileRow(Icons.location_on_outlined, violet, 'Store address', _pAddrCtrl, (v) => _editStoreAddress = v,
+            maxLines: 2),
+        _profileRow(Icons.location_city_rounded, slate, 'City', _pCityCtrl, (v) => _editCity = v),
+        _profileRow(Icons.markunread_mailbox_outlined, teal, 'Pincode', _pPinCtrl, (v) => _editPincode = v,
+            keyboardType: TextInputType.number),
+        _profilePickerRow(Icons.map_outlined, blue, 'State', _editStateName,
+            'Select state', _gstStates,
+            (v) => setState(() => _editStateName = v)),
+        _profileRow(Icons.badge_outlined, slate, 'GSTIN', _pGstinCtrl, (v) => _editStoreGstin = v),
+      ],
+    );
+  }
+
+
+  Widget _settingsDividerLine() =>
+      const Divider(height: 1, color: Color(0xFFE5E5EA));
+
   Widget _buildSettingsAccount() {
     final user = Supabase.instance.client.auth.currentUser;
     final email = user?.email ?? '';
@@ -6403,6 +7354,26 @@ class _BillingScreenState extends State<BillingScreen> {
                     style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w600, color: const Color(0xFF1AAD56))),
               ),
             ]),
+          ),
+          const SizedBox(height: 16),
+          _settingsSectionHeader('CUSTOMER GROUP'),
+          const SizedBox(height: 12),
+          _settingsCard([
+            _settingsTextField(
+              'Group Link',
+              _editWaGroupLink,
+              (v) => _editWaGroupLink = v,
+              keyboardType: TextInputType.url,
+              hint: 'https://chat.whatsapp.com/...',
+            ),
+          ]),
+          Padding(
+            padding: const EdgeInsets.only(left: 2, top: 8),
+            child: Text(
+              'Paste your shop\'s WhatsApp group invite link. Customers see a '
+              'Join Group button on their e-bill. Leave blank to hide it.',
+              style: GoogleFonts.inter(fontSize: 11.5, color: const Color(0xFF6E6E73)),
+            ),
           ),
           const SizedBox(height: 16),
         ],
@@ -7045,8 +8016,19 @@ class _BillingScreenState extends State<BillingScreen> {
     // Thermal defaults to 80mm (3 inch) unless a thermal size is already set.
     if (isThermal && !['2 inch', '3 inch', '4 inch'].contains(paper)) paper = '3 inch';
     bool autoCut = _thermalAutoCut;
+    final printerListCtrl = ScrollController();
+    // The UPI ID printed as the bill QR, chosen from the saved ones; empty
+    // = None (no QR on the bill).
+    final upiList = <String>[
+      ..._upiIds,
+      if (_storeUpiId.trim().isNotEmpty && !_upiIds.contains(_storeUpiId.trim()))
+        _storeUpiId.trim(),
+    ];
+    var chosenUpi = _printUpiQr ? _storeUpiId.trim() : '';
+    final addUpiCtrl = TextEditingController();
+    var addingUpi = false;
 
-    Widget printerRow(String name, {bool selected = false, required VoidCallback onTap, IconData icon = Icons.print_rounded}) {
+    Widget printerRow(String name, {bool selected = false, required VoidCallback onTap, IconData icon = Icons.print_rounded, (String, bool)? status}) {
       return InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
@@ -7069,17 +8051,36 @@ class _BillingScreenState extends State<BillingScreen> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: GoogleFonts.inter(
                       fontSize: 13,
                       fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                       color: selected ? AppColors.primary : AppColors.textDark)),
             ),
+            // What CUPS reports for this queue right now.
+            if (status != null) ...[
+              const SizedBox(width: 8),
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: status.$2 ? AppColors.success : AppColors.textMuted,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(status.$1,
+                  style: GoogleFonts.inter(
+                      fontSize: 11.5, color: AppColors.textMuted)),
+            ],
           ]),
         ),
       );
     }
 
     bool _loadingPrinters = true;
+    var printerStates = <String, String>{};
 
     showDialog(
       context: context,
@@ -7091,7 +8092,13 @@ class _BillingScreenState extends State<BillingScreen> {
               try {
                 final printers = await Printing.listPrinters()
                     .timeout(const Duration(seconds: 5));
-                if (ctx.mounted) setLocal(() => systemPrinters = printers);
+                final states = await _cupsPrinterStates();
+                if (ctx.mounted) {
+                  setLocal(() {
+                    systemPrinters = printers;
+                    printerStates = states;
+                  });
+                }
               } catch (_) {
                 if (ctx.mounted) setLocal(() {});
               }
@@ -7147,12 +8154,43 @@ class _BillingScreenState extends State<BillingScreen> {
                     ]),
                   )
                 else
-                  ...systemPrinters.map((p) => printerRow(
-                        p.name,
-                        selected: !isPdfExport && selPrinter?.url == p.url,
-                        icon: Icons.print_rounded,
-                        onTap: () => setLocal(() { selPrinter = p; isPdfExport = false; }),
-                      )),
+                  // A fixed-height list that scrolls, about three printers
+                  // tall: a Mac with many print queues (PDF, Fax, AirPrint…)
+                  // used to push Save off the bottom of the window.
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 200),
+                    child: Scrollbar(
+                      controller: printerListCtrl,
+                      thumbVisibility: systemPrinters.length > 3,
+                      child: ListView(
+                        controller: printerListCtrl,
+                        shrinkWrap: true,
+                        padding: EdgeInsets.only(
+                            right: systemPrinters.length > 3 ? 10 : 0),
+                        children: [
+                          for (final p in systemPrinters)
+                            printerRow(
+                              p.name,
+                              selected:
+                                  !isPdfExport && selPrinter?.url == p.url,
+                              icon: Icons.print_rounded,
+                              status: _printerStatusLabel(
+                                  p.name, printerStates),
+                              onTap: () => setLocal(() {
+                                selPrinter = p;
+                                isPdfExport = false;
+                                // Auto-switch to Thermal when the name looks
+                                // like an 80mm receipt printer.
+                                if (_looksThermal(p.name)) {
+                                  isThermal = true;
+                                  paper = '3 inch';
+                                }
+                              }),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
 
                 const SizedBox(height: 20),
                 const Divider(height: 1, color: AppColors.border),
@@ -7256,6 +8294,172 @@ class _BillingScreenState extends State<BillingScreen> {
                 const SizedBox(height: 24),
 
                 // Actions
+
+                const SizedBox(height: 20),
+                const Divider(height: 1, color: AppColors.border),
+                const SizedBox(height: 20),
+
+                // Which UPI ID the bill's pay-by-UPI QR uses, picked from the
+                // shop's saved IDs; None prints no QR. The receipt already
+                // skips the QR when the ID is empty, so nothing in the print
+                // pipeline changes.
+                _dialogSectionLabel('UPI ID ON BILL'),
+                const SizedBox(height: 10),
+                Builder(
+                  builder: (bctx) {
+                    void addTyped() {
+                      final id = addUpiCtrl.text.trim();
+                      // A UPI ID is name@bank: one @, nothing blank.
+                      if (!RegExp(r'^[\w.\-]+@[\w.\-]+$').hasMatch(id)) {
+                        _showToast('Enter a UPI ID like name@bank',
+                            isError: true);
+                        return;
+                      }
+                      setLocal(() {
+                        if (!upiList.contains(id)) upiList.add(id);
+                        chosenUpi = id;
+                        addingUpi = false;
+                        addUpiCtrl.clear();
+                      });
+                    }
+
+                    if (addingUpi) {
+                      return Row(children: [
+                        Expanded(
+                          child: TextField(
+                            controller: addUpiCtrl,
+                            autofocus: true,
+                            style: GoogleFonts.inter(fontSize: 13),
+                            onSubmitted: (_) => addTyped(),
+                            decoration:
+                                _dlgInputDecor('New UPI ID, e.g. name@bank'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: () => setLocal(() => addingUpi = false),
+                          child: Text('Cancel',
+                              style: GoogleFonts.inter(
+                                  fontSize: 13, color: AppColors.textMuted)),
+                        ),
+                        ElevatedButton(
+                          onPressed: addTyped,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.primary,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                          ),
+                          child: Text('Add',
+                              style: GoogleFonts.inter(fontSize: 13)),
+                        ),
+                      ]);
+                    }
+
+                    return PopupMenuButton<String>(
+                      tooltip: '',
+                      position: PopupMenuPosition.under,
+                      constraints:
+                          const BoxConstraints(minWidth: 360, maxWidth: 360),
+                      color: Colors.white,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10)),
+                      onSelected: (v) => setLocal(() {
+                        if (v == '\u0001add') {
+                          addingUpi = true;
+                        } else {
+                          chosenUpi = v;
+                        }
+                      }),
+                      itemBuilder: (_) => [
+                        for (final v in ['', ...upiList])
+                          PopupMenuItem<String>(
+                            value: v,
+                            height: 44,
+                            child: Row(children: [
+                              Icon(
+                                chosenUpi == v
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_unchecked,
+                                size: 16,
+                                color: chosenUpi == v
+                                    ? AppColors.primary
+                                    : AppColors.textMuted,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                    v.isEmpty ? 'None — no QR on bill' : v,
+                                    style: GoogleFonts.inter(
+                                        fontSize: 13,
+                                        color: AppColors.textDark)),
+                              ),
+                              // A saved ID can be removed while not in use.
+                              if (v.isNotEmpty && chosenUpi != v)
+                                InkWell(
+                                  onTap: () {
+                                    Navigator.pop(bctx);
+                                    setLocal(() => upiList.remove(v));
+                                  },
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(4),
+                                    child: Icon(Icons.close_rounded,
+                                        size: 15, color: AppColors.textMuted),
+                                  ),
+                                ),
+                            ]),
+                          ),
+                        PopupMenuItem<String>(
+                          value: '\u0001add',
+                          height: 44,
+                          child: Row(children: [
+                            const Icon(Icons.add_rounded,
+                                size: 16, color: AppColors.accentBlue),
+                            const SizedBox(width: 10),
+                            Text('Add UPI ID',
+                                style: GoogleFonts.inter(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.accentBlue)),
+                          ]),
+                        ),
+                      ],
+                      child: Container(
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        decoration: BoxDecoration(
+                          color: AppColors.surfaceVariant,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: AppColors.border),
+                        ),
+                        child: Row(children: [
+                          Icon(Icons.qr_code_2_rounded,
+                              size: 18,
+                              color: chosenUpi.isEmpty
+                                  ? AppColors.textMuted
+                                  : AppColors.primary),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                                chosenUpi.isEmpty
+                                    ? 'None — no QR on bill'
+                                    : chosenUpi,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.inter(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: chosenUpi.isEmpty
+                                        ? AppColors.textMuted
+                                        : AppColors.textDark)),
+                          ),
+                          const Icon(Icons.keyboard_arrow_down_rounded,
+                              size: 18, color: AppColors.textMuted),
+                        ]),
+                      ),
+                    );
+                  },
+                ),
+
+                const SizedBox(height: 24),
                 Row(
                   children: [
                     Expanded(
@@ -7297,11 +8501,17 @@ class _BillingScreenState extends State<BillingScreen> {
                             _selectedPrinter = printerName;
                             _paperSize = paper;
                             _thermalAutoCut = autoCut;
+                            _upiIds = List<String>.from(upiList);
+                            _storeUpiId = chosenUpi;
+                            _printUpiQr = chosenUpi.isNotEmpty;
                           });
                           LocalDbService.saveSettings({
                             'selected_printer': printerName,
                             'paper_size': paper,
                             'thermal_auto_cut': autoCut ? '1' : '0',
+                            'store_upi_id': chosenUpi,
+                            'print_upi_qr': chosenUpi.isNotEmpty ? '1' : '0',
+                            'upi_ids': dart_convert.jsonEncode(upiList),
                           });
                           Navigator.pop(ctx);
                         },
@@ -7418,7 +8628,8 @@ class _BillingScreenState extends State<BillingScreen> {
 
   // ── Print helpers ────────────────────────────────────────────────────────────
 
-  TransactionRecord _snapshotCart(CartProvider cart, {String? invoiceNumber, String? transactionId}) => TransactionRecord(
+  TransactionRecord _snapshotCart(CartProvider cart,
+          {String? invoiceNumber, String? transactionId, bool gstBilled = true}) => TransactionRecord(
         id: transactionId ?? DateTime.now().millisecondsSinceEpoch.toString(),
         customerName: cart.customerName.isEmpty ? null : cart.customerName,
         customerPhone: cart.customerPhone.isEmpty ? null : cart.customerPhone,
@@ -7440,6 +8651,7 @@ class _BillingScreenState extends State<BillingScreen> {
         paymentMethod: _hybridPaymentLabel(cart) ?? cart.paymentMethod.name,
         createdAt: DateTime.now(),
         invoiceNumber: invoiceNumber,
+        gstBilled: gstBilled,
       );
 
   void _printCurrentBill(CartProvider cart, {String docType = 'Invoice', bool toPrinter = false}) =>
@@ -7451,10 +8663,19 @@ class _BillingScreenState extends State<BillingScreen> {
     String docType = _lastPrintDocType;
     final phoneCtrl = TextEditingController(text: cart.customerPhone);
 
+    _printBillDialogOpen = true;
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => Dialog(
+        builder: (ctx, setLocal) => CallbackShortcuts(
+          // Enter is swallowed outright here. A barcode scanner ends every
+          // scan with it, and whatever happens to hold focus must never be
+          // able to print and close the bill on that keystroke.
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.enter): () {},
+            const SingleActivator(LogicalKeyboardKey.numpadEnter): () {},
+          },
+          child: Dialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           child: Container(
             width: 380,
@@ -7611,7 +8832,10 @@ class _BillingScreenState extends State<BillingScreen> {
                     child: Text('Cancel', style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w500)),
                   )),
                   const SizedBox(width: 10),
-                  Expanded(child: ElevatedButton.icon(
+                  // Out of the focus order on purpose: a barcode scanner ends
+                  // every scan with Enter, and a focused Confirm would print
+                  // and close the bill on that stray keystroke.
+                  Expanded(child: ExcludeFocus(child: ElevatedButton.icon(
                     onPressed: () {
                       final txId = _queuedTransactionId.isNotEmpty ? _queuedTransactionId : Uuid().v4();
                       final snapshot = _snapshotCart(cart, transactionId: txId);
@@ -7640,14 +8864,15 @@ class _BillingScreenState extends State<BillingScreen> {
                       elevation: 0,
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     ),
-                  )),
+                  ))),
                 ]),
               ],
             ),
           ),
         ),
+        ),
       ),
-    );
+    ).whenComplete(() => _printBillDialogOpen = false);
   }
 
   /// Opens the inline Custom Product row in the cart and puts the cursor in
@@ -7666,16 +8891,27 @@ class _BillingScreenState extends State<BillingScreen> {
   /// identical path without showing the dialog. [paid] is what the customer
   /// handed over; anything short of the total is recorded as credit.
   Future<void> _finalizeCheckout(CartProvider cart,
-      {required double paid, required bool sendWa}) async {
+      {required double paid,
+      required bool sendWa,
+      bool gstBilled = true}) async {
     final total = cart.total;
-    final invNum = _queuedInvoiceNo.isNotEmpty ? _queuedInvoiceNo : LocalDbService.generateInvoiceId();
+    // One series with the Windows till: the next number in INV/<fy>/<seq>,
+    // read back from the bills already stored. Not the pre-allocated
+    // _queuedInvoiceNo, which cannot know what other devices have issued.
+    // A bill not raised under GST takes the separate 'INV/0001' run, so the
+    // GST series stays gapless for the return.
+    final invNum = gstBilled
+        ? await LocalDbService.nextInvoiceNumber()
+        : await LocalDbService.nextNonGstInvoiceNumber();
     final txId = _queuedTransactionId.isNotEmpty ? _queuedTransactionId : Uuid().v4();
-    final snapshot = _snapshotCart(cart, invoiceNumber: invNum, transactionId: txId);
+    final snapshot = _snapshotCart(cart,
+        invoiceNumber: invNum, transactionId: txId, gstBilled: gstBilled);
     final phone = cart.customerPhone;
     final creditDue = (total - paid).clamp(0.0, total);
     await cart.checkout(
         invoiceNumber: invNum,
         transactionId: txId,
+        gstBilled: gstBilled,
         paymentLabel: _hybridPaymentLabel(cart) ??
             // Part-paid bills: note what was actually collected so the Cash vs
             // Bank box doesn't count the unpaid half as notes in the drawer.
@@ -7770,6 +9006,73 @@ class _BillingScreenState extends State<BillingScreen> {
     } catch (_) {
       return const [];
     }
+  }
+
+  /// What CUPS actually reports for each queue, keyed by queue name.
+  ///
+  /// Read-only. `lpstat -l -p` gives each queue's state line AND its
+  /// "Alerts:" line, which is where the truth lives: a queue whose printer
+  /// is switched off still reads "is idle", but carries
+  /// `Alerts: offline-report`. The printing package's isAvailable only says
+  /// the queue exists, which is why everything used to read Ready.
+  Future<Map<String, String>> _cupsPrinterStates() async {
+    try {
+      final res = await Process.run('/usr/bin/lpstat', ['-l', '-p'])
+          .timeout(const Duration(seconds: 5));
+      if (res.exitCode != 0) return const {};
+      final out = <String, String>{};
+      String? current;
+      for (final raw in (res.stdout as String).split('\n')) {
+        if (raw.trim().isEmpty) continue;
+        final indented = raw.startsWith('\t') || raw.startsWith(' ');
+        if (!indented) {
+          final m =
+              RegExp(r'^printer\s+(\S+)\s+(.*)$').firstMatch(raw.trim());
+          if (m != null) {
+            current = m.group(1);
+            out[current!] = m.group(2)!.toLowerCase();
+          } else {
+            current = null;
+          }
+          continue;
+        }
+        // Only the alerts matter; the rest of -l is description and defaults.
+        final t = raw.trim().toLowerCase();
+        if (current != null && t.startsWith('alerts:')) {
+          out[current] = '${out[current]} ${t.substring(7).trim()}';
+        }
+      }
+      return out;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Turns a CUPS state line into what the dialog shows.
+  /// Returns null when CUPS said nothing about this printer.
+  (String, bool)? _printerStatusLabel(
+      String displayName, Map<String, String> states) {
+    if (states.isEmpty) return null;
+    final q = _matchQueue(displayName, states.keys.toList());
+    final line = q == null ? null : states[q];
+    if (line == null) return null;
+    // The alert wins over the queue state: an offline printer's queue still
+    // calls itself idle.
+    if (line.contains('offline-report') ||
+        line.contains('not responding') ||
+        line.contains('unable to') ||
+        line.contains('waiting for printer')) {
+      return ('Not connected', false);
+    }
+    if (line.contains('media-empty') || line.contains('media-jam')) {
+      return ('Check paper', false);
+    }
+    if (line.contains('disabled') || line.contains('stopped')) {
+      return ('Paused', false);
+    }
+    if (line.contains('now printing')) return ('Printing', true);
+    if (line.contains('idle')) return ('Ready', true);
+    return ('Unknown', false);
   }
 
   /// Resolves a printer's display name to its actual CUPS queue name.
@@ -8035,11 +9338,15 @@ class _BillingScreenState extends State<BillingScreen> {
       return;
     }
     bool sendWaAfterClose = false;
+    // Flags the bill only: the money is untouched. It decides which invoice
+    // series the bill takes and whether it reaches the GST report.
+    bool gstBilled = true;
     final hasPhone = cart.customerPhone.isNotEmpty;
     final hasWa = _waUseApi;
     final total = cart.total;
     final paidCtrl = TextEditingController(text: total.toStringAsFixed(2));
     final paidFocus = FocusNode();
+    _closeBillDialogOpen = true;
 
     showDialog(
       context: context,
@@ -8048,6 +9355,17 @@ class _BillingScreenState extends State<BillingScreen> {
           final paid = double.tryParse(paidCtrl.text) ?? total;
           final credit = (total - paid).clamp(0.0, total);
           final change = (paid - total).clamp(0.0, double.infinity);
+          // One path to closing the bill, so Enter in the Amount Paid box and
+          // the Confirm button can never drift apart.
+          Future<void> doConfirm() async {
+            final paidNow = double.tryParse(paidCtrl.text) ?? total;
+            Navigator.pop(ctx);
+            await _finalizeCheckout(cart,
+                paid: paidNow,
+                sendWa: sendWaAfterClose,
+                gstBilled: gstBilled);
+          }
+
           return AlertDialog(
           shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16)),
@@ -8091,6 +9409,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 ),
                 onChanged: (_) => setLocal(() {}),
+                // Deliberately no onSubmitted: Enter must not close a bill.
               ),
               if (credit > 0 || change > 0) ...[
                 const SizedBox(height: 10),
@@ -8117,6 +9436,49 @@ class _BillingScreenState extends State<BillingScreen> {
               Text(
                 '${cart.itemCount} item(s)',
                 style: GoogleFonts.inter(color: AppColors.textMuted, fontSize: 12),
+              ),
+              const SizedBox(height: 10),
+              // Kept out of the focus walk, so Enter in the amount field
+              // still confirms the bill rather than landing on the switch.
+              ExcludeFocus(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setLocal(() => gstBilled = !gstBilled),
+                  child: Row(children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('GST bill',
+                              style: GoogleFonts.inter(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.textDark)),
+                          Text(
+                              gstBilled
+                                  ? 'Included in the GST report'
+                                  : 'Left out of the GST report · numbered separately',
+                              style: GoogleFonts.inter(
+                                  fontSize: 11,
+                                  color: gstBilled
+                                      ? AppColors.textMuted
+                                      : const Color(0xFFE5484D))),
+                        ],
+                      ),
+                    ),
+                    Transform.scale(
+                      scale: 0.75,
+                      child: Switch(
+                        value: gstBilled,
+                        onChanged: (v) => setLocal(() => gstBilled = v),
+                        activeTrackColor: AppColors.primary,
+                        activeThumbColor: Colors.white,
+                        materialTapTargetSize:
+                            MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ]),
+                ),
               ),
               if (hasPhone && hasWa) ...[
                 const SizedBox(height: 14),
@@ -8161,13 +9523,8 @@ class _BillingScreenState extends State<BillingScreen> {
                 child: Text('Cancel',
                     style: GoogleFonts.inter(
                         color: AppColors.textMuted))),
-            ElevatedButton(
-              onPressed: () async {
-                final paidNow = double.tryParse(paidCtrl.text) ?? total;
-                Navigator.pop(ctx);
-                await _finalizeCheckout(cart,
-                    paid: paidNow, sendWa: sendWaAfterClose);
-              },
+            ExcludeFocus(child: ElevatedButton(
+              onPressed: doConfirm,
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.success,
                 elevation: 0,
@@ -8178,12 +9535,12 @@ class _BillingScreenState extends State<BillingScreen> {
                   style: GoogleFonts.inter(
                       color: Colors.white,
                       fontWeight: FontWeight.w600)),
-            ),
+            )),
           ],
         );
         }
       ),
-    );
+    ).whenComplete(() => _closeBillDialogOpen = false);
     Future.microtask(() => paidFocus.requestFocus());
   }
 
@@ -8425,6 +9782,7 @@ tbody td{font-size:13px;padding:10px 4px;vertical-align:top}
           invoiceLink: invoiceLink,
           paymentStatus: _waPaymentStatus(tx, docType),
           dialCode: _dialCode,
+          groupLink: _waGroupLink,
         );
         if (ok) {
           if (mounted) _showToast('Invoice sent via WhatsApp!');
@@ -11600,6 +12958,1122 @@ end tell
     );
   }
 
+  // ── Bulk Add Products ─────────────────────────────────────────────────────────
+
+  /// Standard GST slabs offered per row. Purely a picker — the rate is stored
+  /// on the product exactly as chosen and no tax maths happens here.
+  static const List<double> _kBulkGstSlabs = [0, 5, 12, 18, 28];
+
+  void _showBulkAddDialog() {
+    _drainBulkDisposals();
+    final firstCategory = _userCategories.isNotEmpty ? _userCategories.first : '';
+    // Reopening picks the draft back up; only a first open seeds blank rows.
+    if (_bulkRows.isEmpty) {
+      _bulkRows.addAll([
+        for (var i = 0; i < 3; i++) _BulkAddRow(category: firstCategory),
+      ]);
+      _bulkPurchaseDate = DateTime.now();
+    }
+    final rows = _bulkRows;
+    final dealerCtrl = _bulkDealerCtrl;
+    final invoiceCtrl = _bulkInvoiceCtrl;
+    DateTime? purchaseDate = _bulkPurchaseDate;
+    bool saving = false;
+    // Whether this batch counts toward Reports -> GST. On by default: a
+    // purchase from a dealer normally carries claimable input GST.
+    bool inGstReport = true;
+    // Set the first time Add Product is pressed with something missing: the
+    // red outlines are a pointer to what the refused save needed, so an
+    // untouched sheet must open unmarked.
+    bool triedSave = false;
+    final addRowsCtrl = TextEditingController(text: '1');
+    // Taxable value as printed on the supplier's GST invoice, typed once for
+    // the whole bill.
+    final taxableCtrl = TextEditingController();
+    // Set once anything reaches the database: those rows are products now, so
+    // the draft must not come back the next time the sheet is opened.
+    bool savedAny = false;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        final filled = rows.where((r) => r.name.text.trim().isNotEmpty).toList();
+        // A GST bill needs the supplier on record; these only prompt, they do
+        // not block the save.
+        final lacksDealer = inGstReport && dealerCtrl.text.trim().isEmpty;
+        final lacksInvoice = inGstReport && invoiceCtrl.text.trim().isEmpty;
+        // Taxable value of the batch: what the stock is worth at selling price,
+        // shown only as a running total for the GST report. Nothing is derived
+        // from it and no tax is added or removed.
+        // What the batch is worth before tax, derived from the GST-inclusive
+        // buying prices. Used only as the hint while nothing has been typed:
+        // the supplier's invoice is the authority, so a typed figure wins.
+        final derivedTaxable = filled.fold<double>(0, (sum, r) {
+          final cost = double.tryParse(r.buying.text.trim()) ?? 0;
+          final gross = cost * r.totalStock;
+          return sum + gross / (1 + r.gst / 100);
+        });
+        final typedTaxable = double.tryParse(taxableCtrl.text.trim()) ?? 0;
+        // Flagged only when there is genuinely nothing to book. A figure
+        // derived from the buying prices is a real value, so the box must not
+        // be marked missing while it is showing one.
+        final lacksTaxable =
+            inGstReport && typedTaxable <= 0 && derivedTaxable <= 0;
+        final needDealer = triedSave && lacksDealer;
+        final needInvoice = triedSave && lacksInvoice;
+        final needTaxable = triedSave && lacksTaxable;
+
+        Future<void> submit() async {
+          if (saving) return;
+          if (filled.isEmpty) {
+            _showToast('Fill in at least one row', isError: true);
+            return;
+          }
+          if (inGstReport) {
+            final missing = [
+              if (lacksDealer) 'dealer name',
+              if (lacksInvoice) 'supplier invoice no.',
+              if (lacksTaxable) 'taxable value',
+            ];
+            if (missing.isNotEmpty) {
+              // No toast: the fields themselves turn red, which says the same
+              // thing without a message to dismiss.
+              setLocal(() => triedSave = true);
+              return;
+            }
+          }
+          // Resolve every SKU up front so a clash aborts before anything is
+          // written. A SKU typed by hand must be unique; an auto one bumps.
+          final taken = <String>{for (final p in _products) p.sku};
+          final resolved = <String>[];
+          for (final r in filled) {
+            final typed = r.sku.text.trim().toUpperCase();
+            if (typed.isNotEmpty) {
+              if (taken.contains(typed)) {
+                _showToast('Row ${rows.indexOf(r) + 1}: SKU "$typed" already exists',
+                    isError: true);
+                return;
+              }
+              taken.add(typed);
+              resolved.add(typed);
+              continue;
+            }
+            var candidate = _generateUniqueSku(r.name.text.trim());
+            if (taken.contains(candidate)) {
+              final m = RegExp(r'^(.*?)(\d+)$').firstMatch(candidate);
+              final prefix = m != null ? m.group(1)! : candidate;
+              var n = m != null ? int.parse(m.group(2)!) : 1;
+              do {
+                n++;
+                candidate = '$prefix${n.toString().padLeft(2, '0')}';
+              } while (taken.contains(candidate));
+            }
+            taken.add(candidate);
+            resolved.add(candidate);
+          }
+
+          setLocal(() => saving = true);
+          final supplier = dealerCtrl.text.trim();
+          final invoiceNo = invoiceCtrl.text.trim();
+          final created = <Product>[];
+          // Denominator for splitting a typed taxable value across the bill.
+          final batchGross = filled.fold<double>(
+              0,
+              (sum, r) =>
+                  sum +
+                  (double.tryParse(r.buying.text.trim()) ?? 0) * r.totalStock);
+          try {
+            for (var i = 0; i < filled.length; i++) {
+              final r = filled[i];
+              final sku = resolved[i];
+              final basePrice = double.tryParse(r.price.text.trim()) ?? 0;
+              // The row's own VARIANT cell is variant one and takes the row's
+              // price and stock; any extra variants carry their own.
+              final variants = <ProductVariant>[];
+              final firstVariant = r.variant.text.trim();
+              if (firstVariant.isNotEmpty) {
+                variants.add(ProductVariant(
+                  id: 'v${DateTime.now().microsecondsSinceEpoch}0',
+                  name: firstVariant,
+                  price: basePrice,
+                  stock: int.tryParse(r.stock.text.trim()) ?? 0,
+                  sku: '$sku-$firstVariant',
+                ));
+              }
+              variants.addAll(_buildVariantsFromDrafts(r.extraVariants, sku, basePrice));
+              final effectiveStock = variants.isNotEmpty
+                  ? variants.fold<int>(0, (s, v) => s + v.stock)
+                  : (int.tryParse(r.stock.text.trim()) ?? 0);
+              final product = Product(
+                id: const Uuid().v4(),
+                name: r.name.text.trim(),
+                price: basePrice,
+                buyingPrice: double.tryParse(r.buying.text.trim()) ?? 0.0,
+                taxPercent: r.gst,
+                hsn: r.hsn.text.trim(),
+                category: r.category,
+                emoji: '',
+                sku: sku,
+                stock: effectiveStock,
+                unit: 'pcs',
+                // Read one at a time: each insert moves the max the next read sees.
+                barcodeNo: await LocalDbService.getNextBarcodeNo(),
+                supplier: supplier,
+                purchaseDate: purchaseDate,
+                variants: variants,
+              );
+              await LocalDbService.insertProduct(product);
+              created.add(product);
+            }
+            for (final p in created) {
+              // Each product takes the share of the typed taxable value that
+              // matches its share of the bill, so the stored values add back
+              // up to exactly what was entered.
+              final gross = p.buyingPrice * p.stock;
+              final share = (typedTaxable > 0 && batchGross > 0)
+                  ? typedTaxable * (gross / batchGross)
+                  : 0.0;
+              await _recordProductPurchase(p,
+                  invoiceNo: invoiceNo,
+                  inGstReport: inGstReport,
+                  taxableValue: share);
+            }
+          } catch (e) {
+            // Keep whatever did save rather than leaving the grid stuck behind
+            // a disabled Cancel: commit those, close, and say what was missed.
+            ConnectivityService.instance.syncNow();
+            if (!ctx.mounted) return;
+            if (created.isNotEmpty) setState(() => _products.addAll(created));
+            savedAny = created.isNotEmpty;
+            Navigator.pop(ctx);
+            _showToast(
+                'Saved ${created.length} of ${filled.length} — $e', isError: true);
+            return;
+          }
+          ConnectivityService.instance.syncNow();
+          if (!ctx.mounted) return;
+          setState(() => _products.addAll(created));
+          savedAny = true;
+          Navigator.pop(ctx);
+          _showToast(created.length == 1
+              ? '${created.first.name} added to inventory'
+              : '${created.length} products added to inventory');
+        }
+
+        // ── Grid cell builders ────────────────────────────────────────────────
+        Widget gridField(
+          TextEditingController c,
+          String hint, {
+          TextAlign align = TextAlign.left,
+          bool number = false,
+          void Function(String)? onChanged,
+        }) =>
+            TextField(
+              controller: c,
+              textAlign: align,
+              enabled: !saving,
+              keyboardType: number
+                  ? const TextInputType.numberWithOptions(decimal: true)
+                  : TextInputType.text,
+              // keyboardType alone filters nothing on desktop: without this a
+              // typed word lands in a price or quantity and silently parses
+              // as zero.
+              inputFormatters: number ? _kDecimalOnly : null,
+              // Enter walks the grid like Tab does: across a row, then on to
+              // the next one, so a batch can be typed without the mouse.
+              textInputAction: TextInputAction.next,
+              onSubmitted: (_) => FocusScope.of(ctx).nextFocus(),
+              style: GoogleFonts.inter(fontSize: 12.5, color: AppColors.textDark),
+              decoration: InputDecoration(
+                hintText: hint,
+                hintStyle: GoogleFonts.inter(
+                    fontSize: 12.5,
+                    color: AppColors.textMuted.withValues(alpha: 0.45)),
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 11),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+              ),
+              onChanged: onChanged,
+            );
+
+        Widget headCell(String text, double width, {TextAlign align = TextAlign.left}) =>
+            SizedBox(
+              width: width,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Text(text,
+                    textAlign: align,
+                    style: GoogleFonts.inter(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textMuted,
+                      letterSpacing: 0.8,
+                    )),
+              ),
+            );
+
+        return Dialog(
+          backgroundColor: Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: SizedBox(
+            width: 1180,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // ── Header ────────────────────────────────────────────────────
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+                  decoration: const BoxDecoration(
+                    color: AppColors.surfaceVariant,
+                    borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+                    border: Border(bottom: BorderSide(color: AppColors.border)),
+                  ),
+                  child: Row(children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: AppColors.primary,
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: const Icon(Icons.playlist_add_rounded,
+                          color: Colors.white, size: 19),
+                    ),
+                    const SizedBox(width: 12),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('Bulk Add Products',
+                            style: GoogleFonts.manrope(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.textDark,
+                            )),
+                        const SizedBox(height: 2),
+                        Text('One row per line of stock · use + on a row to add its variants',
+                            style: GoogleFonts.inter(
+                                fontSize: 12, color: AppColors.textMuted)),
+                      ],
+                    ),
+                    const Spacer(),
+                    // Empties the whole grid back to three blank rows. The
+                    // dealer, invoice no. and date above are left alone — they
+                    // describe the batch, not the products.
+                    TextButton.icon(
+                      onPressed: (saving || rows.every((r) => r.isEmpty))
+                          ? null
+                          : () => setLocal(() {
+                                for (final r in rows) {
+                                  r.dispose();
+                                }
+                                rows
+                                  ..clear()
+                                  ..addAll([
+                                    for (var i = 0; i < 3; i++)
+                                      _BulkAddRow(category: firstCategory),
+                                  ]);
+                              }),
+                      icon: const Icon(Icons.refresh_rounded, size: 15),
+                      label: Text('Clear products',
+                          style: GoogleFonts.inter(
+                              fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      style: TextButton.styleFrom(
+                          foregroundColor: AppColors.textMuted,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          minimumSize: const Size(0, 32)),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      onPressed: saving ? null : () => Navigator.pop(ctx),
+                      icon: const Icon(Icons.close_rounded,
+                          size: 18, color: AppColors.textMuted),
+                      style: IconButton.styleFrom(
+                          minimumSize: const Size(32, 32), padding: EdgeInsets.zero),
+                    ),
+                  ]),
+                ),
+
+                // ── Applies to all rows ───────────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 20, 28, 4),
+                  child: Row(children: [
+                    SizedBox(
+                      width: 150,
+                      child: _dlgLabel('APPLIES TO ALL ROWS'),
+                    ),
+                    const SizedBox(width: 12),
+                    // Dealer — type to filter the dealers already on file;
+                    // a name that is not on the list is kept as typed.
+                    Expanded(
+                      child: Builder(builder: (fctx) {
+                        final names = <String>{
+                          for (final d in _reportDealers) d.name
+                        }.toList()
+                          ..sort((a, b) =>
+                              a.toLowerCase().compareTo(b.toLowerCase()));
+                        return LayoutBuilder(builder: (_, box) {
+                          return RawAutocomplete<String>(
+                            textEditingController: dealerCtrl,
+                            focusNode: _bulkDealerFocus,
+                            optionsBuilder: (v) {
+                              final q = v.text.trim().toLowerCase();
+                              final matches = (q.isEmpty
+                                      ? names
+                                      : names.where((n) =>
+                                          n.toLowerCase().contains(q)))
+                                  .toList();
+                              // A name matching nothing is exactly when you
+                              // want to add a dealer, so keep the popup open
+                              // with only that row in it.
+                              return matches.isEmpty
+                                  ? const [_kAddDealerOnly]
+                                  : matches;
+                            },
+                            onSelected: (_) => setLocal(() {}),
+                            fieldViewBuilder:
+                                (_, ctrl, node, onFieldSubmitted) => TextField(
+                              controller: ctrl,
+                              focusNode: node,
+                              enabled: !saving,
+                              onChanged: (_) => setLocal(() {}),
+                              onSubmitted: (_) => onFieldSubmitted(),
+                              style: GoogleFonts.inter(
+                                  fontSize: 13, color: AppColors.textDark),
+                              decoration: _dlgInputDecor(inGstReport
+                                      ? 'Enter dealer name'
+                                      : 'Select or type dealer')
+                                  .copyWith(
+                                enabledBorder:
+                                    needDealer ? _dlgNeededBorder : null,
+                                // Keeps the old dropdown's affordance: the
+                                // list opens on focus, so the caret just
+                                // takes focus, and gives it up to close.
+                                // ExcludeFocus: a focusable button here takes
+                                // the focus off the field on click, closing
+                                // the very list it is meant to open.
+                                suffixIcon: ExcludeFocus(
+                                    child: IconButton(
+                                  tooltip: 'Show dealers',
+                                  onPressed: saving
+                                      ? null
+                                      : () {
+                                          if (_bulkDealerFocus.hasFocus) {
+                                            _bulkDealerFocus.unfocus();
+                                          } else {
+                                            _bulkDealerFocus.requestFocus();
+                                            // RawAutocomplete rebuilds its
+                                            // list only when the controller
+                                            // notifies, so focus alone leaves
+                                            // it empty. Touching the text and
+                                            // putting it straight back is a
+                                            // real change, which triggers it.
+                                            final t = dealerCtrl.text;
+                                            dealerCtrl.text = '$t ';
+                                            dealerCtrl.text = t;
+                                          }
+                                          setLocal(() {});
+                                        },
+                                  icon: const Icon(
+                                      Icons.keyboard_arrow_down_rounded,
+                                      size: 18,
+                                      color: AppColors.textMuted),
+                                  style: IconButton.styleFrom(
+                                      minimumSize: const Size(28, 28),
+                                      padding: EdgeInsets.zero),
+                                )),
+                                suffixIconConstraints: const BoxConstraints(
+                                    minWidth: 34, minHeight: 28),
+                              ),
+                            ),
+                            optionsViewBuilder: (_, onSelected, options) =>
+                                Align(
+                              alignment: Alignment.topLeft,
+                              child: Material(
+                                elevation: 4,
+                                borderRadius: BorderRadius.circular(10),
+                                color: Colors.white,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                      maxHeight: 220, maxWidth: box.maxWidth),
+                                  child: Builder(builder: (_) {
+                                    final dealers = (options.length == 1 &&
+                                            options.first == _kAddDealerOnly)
+                                        ? const <String>[]
+                                        : options.toList();
+                                    return ListView.builder(
+                                      padding: EdgeInsets.zero,
+                                      shrinkWrap: true,
+                                      itemCount: dealers.length + 1,
+                                      itemBuilder: (_, i) {
+                                        if (i == 0) {
+                                          // Its own tap handler, never
+                                          // onSelected: this row is an action,
+                                          // not a name to put in the field.
+                                          return InkWell(
+                                            onTap: () async {
+                                              _bulkDealerFocus.unfocus();
+                                              final added =
+                                                  await _showQuickAddDealerDialog(
+                                                      fctx);
+                                              if (added != null &&
+                                                  added.isNotEmpty) {
+                                                dealerCtrl.text = added;
+                                              }
+                                              setLocal(() {});
+                                            },
+                                            child: Container(
+                                              padding: const EdgeInsets
+                                                  .symmetric(
+                                                  horizontal: 14,
+                                                  vertical: 10),
+                                              decoration: const BoxDecoration(
+                                                border: Border(
+                                                    bottom: BorderSide(
+                                                        color: AppColors
+                                                            .border)),
+                                              ),
+                                              child: Row(children: [
+                                                const Icon(Icons.add_rounded,
+                                                    size: 15,
+                                                    color: AppColors
+                                                        .accentBlue),
+                                                const SizedBox(width: 8),
+                                                Text('Add new dealer',
+                                                    style: GoogleFonts.inter(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: AppColors
+                                                            .accentBlue)),
+                                              ]),
+                                            ),
+                                          );
+                                        }
+                                        final o = dealers[i - 1];
+                                        return InkWell(
+                                          onTap: () => onSelected(o),
+                                          child: Padding(
+                                            padding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 14,
+                                                    vertical: 10),
+                                            child: Text(o,
+                                                maxLines: 1,
+                                                overflow:
+                                                    TextOverflow.ellipsis,
+                                                style: GoogleFonts.inter(
+                                                    fontSize: 13,
+                                                    color:
+                                                        AppColors.textDark)),
+                                          ),
+                                        );
+                                      },
+                                    );
+                                  }),
+                                ),
+                              ),
+                            ),
+                          );
+                        });
+                      }),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: invoiceCtrl,
+                        enabled: !saving,
+                        onChanged: (_) => setLocal(() {}),
+                        textInputAction: TextInputAction.next,
+                        onSubmitted: (_) => FocusScope.of(ctx).nextFocus(),
+                        style: GoogleFonts.inter(
+                            fontSize: 13, color: AppColors.textDark),
+                        decoration: _dlgInputDecor(inGstReport
+                                ? 'Enter supplier invoice no.'
+                                : 'Supplier invoice no.')
+                            .copyWith(
+                          enabledBorder: needInvoice ? _dlgNeededBorder : null,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Builder(builder: (dctx) => GestureDetector(
+                        onTap: saving
+                            ? null
+                            : () async {
+                                final now = DateTime.now();
+                                final picked = await showDatePicker(
+                                  context: dctx,
+                                  initialDate: purchaseDate ?? now,
+                                  firstDate: DateTime(now.year - 5),
+                                  lastDate: DateTime(now.year + 1),
+                                );
+                                if (picked != null) setLocal(() => purchaseDate = picked);
+                              },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 13),
+                          decoration: BoxDecoration(
+                            color: AppColors.surfaceVariant,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: AppColors.border),
+                          ),
+                          child: Row(children: [
+                            const Icon(Icons.calendar_today_outlined,
+                                size: 15, color: AppColors.textMuted),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                  purchaseDate != null
+                                      ? _fmtDate(purchaseDate!)
+                                      : 'Purchase date',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.inter(
+                                      fontSize: 13,
+                                      color: purchaseDate != null
+                                          ? AppColors.textDark
+                                          : AppColors.textMuted)),
+                            ),
+                            if (purchaseDate != null)
+                              GestureDetector(
+                                onTap: saving
+                                    ? null
+                                    : () => setLocal(() => purchaseDate = null),
+                                child: const Icon(Icons.close_rounded,
+                                    size: 15, color: AppColors.textMuted),
+                              ),
+                          ]),
+                        ),
+                      )),
+                    ),
+                    const SizedBox(width: 12),
+                    // A GST bill is one whose input tax is claimable, so it
+                    // needs the dealer and their invoice number on record.
+                    // Off, the batch is still saved — it just stays out of
+                    // Reports -> GST.
+                    Container(
+                      padding: const EdgeInsets.only(left: 12, right: 4),
+                      height: 46,
+                      decoration: BoxDecoration(
+                        color: AppColors.surfaceVariant,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Text('GST Bill',
+                            style: GoogleFonts.inter(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.textDark)),
+                        const SizedBox(width: 6),
+                        Switch(
+                          value: inGstReport,
+                          onChanged: saving
+                              ? null
+                              : (v) => setLocal(() => inGstReport = v),
+                          activeTrackColor: const Color(0xFF34C759),
+                          activeThumbColor: Colors.white,
+                        ),
+                      ]),
+                    ),
+                  ]),
+                ),
+
+                // ── Grid ──────────────────────────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 16, 28, 0),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border.all(color: AppColors.border),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Column(children: [
+                      // Column headings
+                      Container(
+                        height: 38,
+                        decoration: const BoxDecoration(
+                          color: AppColors.surfaceVariant,
+                          borderRadius:
+                              BorderRadius.vertical(top: Radius.circular(11)),
+                          border: Border(
+                              bottom: BorderSide(color: AppColors.border)),
+                        ),
+                        child: Row(children: [
+                          headCell('', 34),
+                          Expanded(flex: 3, child: headCell('PRODUCT NAME', 200)),
+                          Expanded(flex: 2, child: headCell('VARIANT', 140)),
+                          headCell('SKU', 92),
+                          headCell('HSN', 86),
+                          headCell('CATEGORY', 140),
+                          headCell('PRICE', 78, align: TextAlign.right),
+                          headCell('GST', 72),
+                          headCell('STOCK', 70, align: TextAlign.right),
+                          headCell('BUYING', 84, align: TextAlign.right),
+                          headCell('', 68),
+                        ]),
+                      ),
+                      // Rows
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 340),
+                        child: SingleChildScrollView(
+                          child: Column(children: [
+                            for (var i = 0; i < rows.length; i++)
+                              _bulkAddRowWidget(
+                                index: i,
+                                row: rows[i],
+                                rows: rows,
+                                saving: saving,
+                                setLocal: setLocal,
+                                gridField: gridField,
+                              ),
+                            // Add row, in the quantity typed beside it
+                            Container(
+                              height: 44,
+                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                              alignment: Alignment.centerLeft,
+                              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                InkWell(
+                                  onTap: saving
+                                      ? null
+                                      : () => setLocal(() {
+                                            final n = int.tryParse(
+                                                    addRowsCtrl.text.trim()) ??
+                                                1;
+                                            for (var i = 0;
+                                                i < n.clamp(1, 50);
+                                                i++) {
+                                              rows.add(_BulkAddRow(
+                                                  category: firstCategory));
+                                            }
+                                          }),
+                                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                    const Icon(Icons.add_rounded,
+                                        size: 16, color: AppColors.accentBlue),
+                                    const SizedBox(width: 6),
+                                    Text('Add Row',
+                                        style: GoogleFonts.inter(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppColors.accentBlue)),
+                                  ]),
+                                ),
+                                const SizedBox(width: 10),
+                                SizedBox(
+                                  width: 46,
+                                  height: 28,
+                                  child: TextField(
+                                    controller: addRowsCtrl,
+                                    enabled: !saving,
+                                    textAlign: TextAlign.center,
+                                    // Zero padding alone leaves the digit
+                                    // riding high in a fixed-height field;
+                                    // this is what actually centres it.
+                                    textAlignVertical: TextAlignVertical.center,
+                                    keyboardType: TextInputType.number,
+                                    inputFormatters: [
+                                      FilteringTextInputFormatter.digitsOnly
+                                    ],
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        color: AppColors.textDark),
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              horizontal: 6),
+                                      filled: true,
+                                      fillColor: AppColors.surfaceVariant,
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(6),
+                                        borderSide: BorderSide.none,
+                                      ),
+                                      enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(6),
+                                        borderSide: BorderSide.none,
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(6),
+                                        borderSide: const BorderSide(
+                                            color: AppColors.border),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text('rows',
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        color: AppColors.textMuted)),
+                              ]),
+                            ),
+                          ]),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
+
+                // ── Footer ────────────────────────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 18, 28, 22),
+                  child: Row(children: [
+                    Text(
+                        filled.isEmpty
+                            ? 'Fill in a row to continue'
+                            : '${filled.length} of ${rows.length} rows ready · '
+                                '${filled.length} ${filled.length == 1 ? 'product' : 'products'}',
+                        style: GoogleFonts.inter(
+                            fontSize: 12.5, color: AppColors.textMuted)),
+                    const SizedBox(width: 16),
+                    // Mirrors the GST Bill switch above: what Reports -> GST
+                    // will book for this batch, or a prompt while it is a GST
+                    // bill with nothing to book yet.
+                    Builder(
+                      builder: (_) {
+                        // Matches the save gate: red only while neither a
+                        // typed nor a derived figure exists.
+                        final needValue = needTaxable;
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: AppColors.surfaceVariant,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                                color: needValue
+                                    ? const Color(0xFFE5484D)
+                                    : AppColors.border),
+                          ),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            Text('GST REPORT  ₹ ',
+                                style: GoogleFonts.inter(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textMuted,
+                                  letterSpacing: 0.8,
+                                )),
+                            if (!inGstReport)
+                              Text('excluded',
+                                  style: GoogleFonts.inter(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.textMuted))
+                            else
+                              SizedBox(
+                                width: 110,
+                                height: 20,
+                                child: TextField(
+                                  controller: taxableCtrl,
+                                  enabled: !saving,
+                                  keyboardType: TextInputType.number,
+                                  inputFormatters: _kDecimalOnly,
+                                  onChanged: (_) => setLocal(() {}),
+                                  style: GoogleFonts.inter(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.textDark,
+                                  ),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    contentPadding: EdgeInsets.zero,
+                                    border: InputBorder.none,
+                                    // The derived figure is the hint, so
+                                    // leaving it blank still books something
+                                    // sensible.
+                                    hintText: derivedTaxable > 0
+                                        ? derivedTaxable.toStringAsFixed(2)
+                                        : 'enter taxable value',
+                                    hintStyle: GoogleFonts.inter(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: needValue
+                                          ? const Color(0xFFE5484D)
+                                          : AppColors.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ]),
+                        );
+                      },
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: saving ? null : () => Navigator.pop(ctx),
+                      child: Text('Cancel',
+                          style: GoogleFonts.inter(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textMuted)),
+                    ),
+                    const SizedBox(width: 10),
+                    ElevatedButton(
+                      // The GST fields only warn: the button stays live and
+                      // submit() says what is missing, rather than going dead
+                      // with no explanation.
+                      onPressed: (saving || filled.isEmpty) ? null : submit,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        disabledBackgroundColor: AppColors.border,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 22, vertical: 16),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(9)),
+                        elevation: 0,
+                      ),
+                      child: saving
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white))
+                          : Text('Add Product',
+                              style: GoogleFonts.inter(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white)),
+                    ),
+                  ]),
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
+    ).then((_) {
+      // Queued, not disposed: this runs while the sheet is still animating
+      // out and its fields are still reading these. An untouched grid is
+      // dropped so the next open starts clean rather than restoring blanks.
+      _bulkPendingDispose.add(addRowsCtrl.dispose);
+      _bulkPendingDispose.add(taxableCtrl.dispose);
+      _bulkPurchaseDate = purchaseDate;
+      if (savedAny) {
+        _clearBulkDraft();
+        return;
+      }
+      if (_bulkRows.every((r) => r.isEmpty) &&
+          dealerCtrl.text.trim().isEmpty &&
+          invoiceCtrl.text.trim().isEmpty) {
+        _clearBulkDraft();
+      }
+    });
+  }
+
+  /// Drops the Bulk Add draft and frees its controllers. Called once a batch
+  /// is saved — those rows are products now — and when an untouched grid is
+  /// closed.
+  /// Frees whatever the last closed Bulk Add sheet left behind. Safe to call
+  /// only when that sheet is gone for good.
+  void _drainBulkDisposals() {
+    for (final d in _bulkPendingDispose) {
+      d();
+    }
+    _bulkPendingDispose.clear();
+  }
+
+  void _clearBulkDraft() {
+    for (final r in _bulkRows) {
+      _bulkPendingDispose.add(r.dispose);
+    }
+    _bulkRows.clear();
+    _bulkDealerCtrl.clear();
+    _bulkInvoiceCtrl.clear();
+    _bulkPurchaseDate = null;
+  }
+
+  /// One line of the bulk grid, plus any extra variant lines hanging off it.
+  Widget _bulkAddRowWidget({
+    required int index,
+    required _BulkAddRow row,
+    required List<_BulkAddRow> rows,
+    required bool saving,
+    required void Function(void Function()) setLocal,
+    required Widget Function(TextEditingController, String,
+            {TextAlign align, bool number, void Function(String)? onChanged})
+        gridField,
+  }) {
+    return Column(children: [
+      Container(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: AppColors.border)),
+        ),
+        child: Row(children: [
+          SizedBox(
+            width: 34,
+            child: Text('${index + 1}',
+                textAlign: TextAlign.center,
+                style: GoogleFonts.inter(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textMuted)),
+          ),
+          Expanded(
+            flex: 3,
+            child: gridField(row.name, 'e.g. Wireless Mouse',
+                onChanged: (_) => setLocal(() {})),
+          ),
+          Expanded(flex: 2, child: gridField(row.variant, 'e.g. Large')),
+          SizedBox(width: 92, child: gridField(row.sku, 'auto')),
+          SizedBox(width: 86, child: gridField(row.hsn, 'e.g. 8517')),
+          // Category
+          SizedBox(
+            width: 140,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: DropdownButton<String>(
+                value: _userCategories.contains(row.category) ? row.category : null,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                icon: const Icon(Icons.keyboard_arrow_down_rounded,
+                    size: 16, color: AppColors.textMuted),
+                hint: Text('Category',
+                    style: GoogleFonts.inter(
+                        fontSize: 12.5,
+                        color: AppColors.textMuted.withValues(alpha: 0.45))),
+                items: _userCategories
+                    .map((c) => DropdownMenuItem(
+                        value: c,
+                        child: Text(c,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.inter(
+                                fontSize: 12.5, color: AppColors.textDark))))
+                    .toList(),
+                onChanged: saving
+                    ? null
+                    : (v) => setLocal(() => row.category = v ?? row.category),
+                dropdownColor: Colors.white,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 78,
+            child: gridField(row.price, '0.00',
+                align: TextAlign.right,
+                number: true,
+                onChanged: (_) => setLocal(() {})),
+          ),
+          // GST slab
+          SizedBox(
+            width: 72,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: DropdownButton<double>(
+                value: row.gst,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                icon: const Icon(Icons.keyboard_arrow_down_rounded,
+                    size: 16, color: AppColors.textMuted),
+                items: _kBulkGstSlabs
+                    .map((g) => DropdownMenuItem(
+                        value: g,
+                        child: Text('${g.toStringAsFixed(0)}%',
+                            style: GoogleFonts.inter(
+                                fontSize: 12.5, color: AppColors.textDark))))
+                    .toList(),
+                onChanged:
+                    saving ? null : (v) => setLocal(() => row.gst = v ?? row.gst),
+                dropdownColor: Colors.white,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 70,
+            child: gridField(row.stock, '0',
+                align: TextAlign.right,
+                number: true,
+                onChanged: (_) => setLocal(() {})),
+          ),
+          SizedBox(
+            width: 84,
+            child: gridField(row.buying, '0.00',
+                align: TextAlign.right,
+                number: true,
+                onChanged: (_) => setLocal(() {})),
+          ),
+          // Row actions
+          SizedBox(
+            width: 68,
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              IconButton(
+                tooltip: 'Add a variant of this product',
+                onPressed: saving
+                    ? null
+                    : () => setLocal(() => row.extraVariants.add(_VariantDraft())),
+                icon: const Icon(Icons.add_rounded,
+                    size: 16, color: AppColors.textMuted),
+                style: IconButton.styleFrom(
+                    minimumSize: const Size(28, 28), padding: EdgeInsets.zero),
+              ),
+              IconButton(
+                tooltip: 'Remove this row',
+                onPressed: (saving || rows.length <= 1)
+                    ? null
+                    : () => setLocal(() {
+                          rows.removeAt(index).dispose();
+                        }),
+                icon: const Icon(Icons.close_rounded,
+                    size: 16, color: AppColors.textMuted),
+                style: IconButton.styleFrom(
+                    minimumSize: const Size(28, 28), padding: EdgeInsets.zero),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      // Extra variants of this row
+      for (var v = 0; v < row.extraVariants.length; v++)
+        Container(
+          decoration: const BoxDecoration(
+            color: AppColors.surfaceVariant,
+            border: Border(top: BorderSide(color: AppColors.border)),
+          ),
+          child: Row(children: [
+            const SizedBox(width: 34),
+            const SizedBox(width: 24),
+            Icon(Icons.subdirectory_arrow_right_rounded,
+                size: 14, color: AppColors.textMuted.withValues(alpha: 0.6)),
+            Expanded(
+                flex: 3,
+                child: gridField(row.extraVariants[v].name, 'variant name')),
+            SizedBox(
+                width: 92, child: gridField(row.extraVariants[v].sku, 'auto')),
+            SizedBox(
+              width: 78,
+              child: gridField(row.extraVariants[v].price, 'price',
+                  align: TextAlign.right, number: true),
+            ),
+            SizedBox(
+              width: 70,
+              child: gridField(row.extraVariants[v].stock, '0',
+                  align: TextAlign.right,
+                  number: true,
+                  onChanged: (_) => setLocal(() {})),
+            ),
+            const Spacer(),
+            IconButton(
+              tooltip: 'Remove this variant',
+              onPressed:
+                  saving ? null : () => setLocal(() => row.extraVariants.removeAt(v)),
+              icon: const Icon(Icons.close_rounded,
+                  size: 15, color: AppColors.textMuted),
+              style: IconButton.styleFrom(
+                  minimumSize: const Size(28, 28), padding: EdgeInsets.zero),
+            ),
+            const SizedBox(width: 20),
+          ]),
+        ),
+    ]);
+  }
+
   // ── Add Product Dialog ────────────────────────────────────────────────────────
 
   String _generateUniqueSku(String name, {String? excludeId}) {
@@ -12348,10 +14822,18 @@ end tell
   // Hardware keyboard handler — pure-digit sequences go silently to cart
   bool _handleHardwareKey(KeyEvent event) {
     if (event is! KeyDownEvent || !mounted) return false;
+    // Nothing may confirm the Print Bill sheet from the keyboard, whatever
+    // holds focus: a stray scanner Enter must not print and close a bill.
+    if ((_printBillDialogOpen || _closeBillDialogOpen) &&
+        (event.logicalKey == LogicalKeyboardKey.enter ||
+            event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+      return true;
+    }
     final isCmd = HardwareKeyboard.instance.isMetaPressed ||
         HardwareKeyboard.instance.isControlPressed;
     final noDialogOpen = ModalRoute.of(context)?.isCurrent != false;
-    // Cmd/Ctrl+P → Print Barcodes on Inventory, Print Bill on Billing
+    // Cmd/Ctrl+P → Print Barcodes on Inventory, step the payment method on
+    // Billing. Printing a bill moved to Cmd/Ctrl+B.
     if (event.logicalKey == LogicalKeyboardKey.keyP && isCmd) {
       if (_selectedTab == 2 && noDialogOpen) {
         _bulkPrintQtys = { for (final p in _products) p.id: p.stock > 0 ? p.stock : 1 };
@@ -12361,16 +14843,60 @@ end tell
         return true;
       }
       if (_selectedTab == 1 && noDialogOpen) {
-        if (_isPrinting) return true;
+        const order = [
+          PaymentMethod.cash,
+          PaymentMethod.card,
+          PaymentMethod.upi,
+          PaymentMethod.hybrid,
+        ];
         final cart = context.read<CartProvider>();
-        if (cart.items.isEmpty) {
-          _showToast('Cart is empty', isError: true);
-          return true;
+        final next = order[(order.indexOf(cart.paymentMethod) + 1) %
+            order.length];
+        // Exactly what tapping a pill does: a split belongs to the bill it
+        // was typed for, so leaving Hybrid must not leave stale amounts.
+        if (next != PaymentMethod.hybrid) {
+          _hybridCashCtrl.clear();
+          _hybridUpiCtrl.clear();
         }
-        _showPrintBillDialog(cart);
+        cart.setPaymentMethod(next);
         return true;
       }
       return false;
+    }
+    // Cmd/Ctrl+B on Billing → Print Bill, the branch that used to sit on
+    // Cmd/Ctrl+P. Unchanged otherwise.
+    if (event.logicalKey == LogicalKeyboardKey.keyB && isCmd) {
+      if (_selectedTab != 1 || !noDialogOpen) return false;
+      if (_isPrinting) return true;
+      final cart = context.read<CartProvider>();
+      if (cart.items.isEmpty) {
+        _showToast('Cart is empty', isError: true);
+        return true;
+      }
+      _showPrintBillDialog(cart);
+      return true;
+    }
+    // Cmd/Ctrl+'=' on Billing → the Custom Product row, same as the button
+    // and the same as the existing Shift + '+'.
+    if (event.logicalKey == LogicalKeyboardKey.equal && isCmd) {
+      if (_selectedTab != 1 || !noDialogOpen) return false;
+      if (!_addingCustomProduct) _startCustomProduct();
+      return true;
+    }
+    // Cmd/Ctrl+N on Billing → the customer name box, for a bill that needs
+    // the customer on it.
+    if (event.logicalKey == LogicalKeyboardKey.keyN && isCmd) {
+      if (_selectedTab != 1 || !noDialogOpen) return false;
+      _customerNameFocus.requestFocus();
+      return true;
+    }
+    // Cmd/Ctrl+D on Billing → open the discount box and put the cursor in
+    // it. The box is not built until it is opened, so focusing alone is not
+    // enough.
+    if (event.logicalKey == LogicalKeyboardKey.keyD && isCmd) {
+      if (_selectedTab != 1 || !noDialogOpen) return false;
+      _discountToggleKey.currentState?.openInput();
+      return true;
     }
     // Cmd/Ctrl+C on Billing → Paid - Close Bill. Real copy still wins whenever
     // text is actually selected, so this never eats a deliberate Cmd+C.
@@ -12423,7 +14949,8 @@ end tell
     if (focus?.context?.widget is EditableText) return false;
     if (_customerNameFocus.hasFocus || _customerPhoneFocus.hasFocus ||
         _searchFocus.hasFocus || _addCustomerFocus.hasFocus ||
-        _discountFocus.hasFocus || _customNameFocus.hasFocus ||
+        _discountFocus.hasFocus || _roundFocus.hasFocus ||
+        _customNameFocus.hasFocus ||
         _customPriceFocus.hasFocus ||
         _hybridCashFocus.hasFocus || _hybridUpiFocus.hasFocus) return false;
 
@@ -12512,6 +15039,25 @@ end tell
         color: AppColors.textMuted,
         letterSpacing: 1,
       ));
+
+  /// Digits with at most one decimal point. Rejects a leading '.', a second
+  /// one, and every letter, so a price or quantity can only ever hold a number.
+  static final List<TextInputFormatter> _kDecimalOnly = [
+    FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+    TextInputFormatter.withFunction((old, now) {
+      final t = now.text;
+      if (t.isEmpty) return now;
+      if (t.startsWith('.')) return old;
+      return '.'.allMatches(t).length > 1 ? old : now;
+    }),
+  ];
+
+  /// Outline for a field a GST bill still needs filled in. A prompt, not a
+  /// block: the batch saves either way.
+  static final OutlineInputBorder _dlgNeededBorder = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(10),
+    borderSide: const BorderSide(color: Color(0xFFE5484D)),
+  );
 
   InputDecoration _dlgInputDecor(String hint) => InputDecoration(
         hintText: hint,
@@ -13190,7 +15736,15 @@ end tell
               style: GoogleFonts.inter(fontSize: 13, color: AppColors.textMuted)),
           const SizedBox(height: 24),
           if (_utilitiesView == 'Quotation') _buildQuotationView(),
-          if (_utilitiesView == 'GST') _buildGstView(),
+          // The GST list is as long as the month's bills, so it scrolls
+          // within the space the page has rather than running off the
+          // bottom. Scrolling the whole page instead would leave this
+          // Column unbounded and break the Quotation view above, which
+          // an IndexedStack lays out even while it is hidden.
+          if (_utilitiesView == 'GST')
+            Expanded(
+              child: SingleChildScrollView(child: _buildGstView()),
+            ),
         ],
       ),
     );
@@ -13200,29 +15754,694 @@ end tell
   // Read-only. Lists the bills already loaded for this month that carried tax;
   // bills with no GST are left out. Nothing here recomputes tax — every figure
   // shown is a value stored on the sale.
-  Widget _buildGstView() {
-    final rows = _txListMonth.where((t) => t.taxAmount > 0).toList()
-      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
-    String fmtAmt(double v) {
-      final parts = v.toStringAsFixed(2).split('.');
-      final intPart = parts[0];
-      final buf = StringBuffer();
-      for (int i = 0; i < intPart.length; i++) {
-        if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
-        buf.write(intPart[i]);
+  // ── GST export helpers ──────────────────────────────────────────────────
+  // Ported from the Windows app so both tills write the same files.
+
+  static String _csvCell(String v) => v.contains(RegExp(r'[",\n]'))
+      ? '"${v.replaceAll('"', '""')}"'
+      : v;
+
+  /// Reads back CSV text written with [_csvCell]: quoted cells may hold
+  /// commas, newlines and doubled quotes.
+  static List<List<String>> _parseCsv(String text) {
+    final rows = <List<String>>[];
+    var row = <String>[];
+    final cell = StringBuffer();
+    var quoted = false;
+    for (var i = 0; i < text.length; i++) {
+      final ch = text[i];
+      if (quoted) {
+        if (ch == '"') {
+          if (i + 1 < text.length && text[i + 1] == '"') {
+            cell.write('"');
+            i++;
+          } else {
+            quoted = false;
+          }
+        } else {
+          cell.write(ch);
+        }
+      } else if (ch == '"') {
+        quoted = true;
+      } else if (ch == ',') {
+        row.add(cell.toString());
+        cell.clear();
+      } else if (ch == '\n' || ch == '\r') {
+        if (ch == '\r' && i + 1 < text.length && text[i + 1] == '\n') i++;
+        row.add(cell.toString());
+        cell.clear();
+        rows.add(row);
+        row = <String>[];
+      } else {
+        cell.write(ch);
       }
-      return '$_currencySymbol$buf.${parts[1]}';
+    }
+    if (cell.isNotEmpty || row.isNotEmpty) {
+      row.add(cell.toString());
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  /// A real Excel workbook (.xlsx), one sheet per entry, built with the
+  /// archive package (an .xlsx is a ZIP of XML), so no spreadsheet package is
+  /// needed. The first row of each sheet is the header: bold and frozen. A
+  /// cell that is a plain number is stored as a number so Excel can total it;
+  /// anything else (GSTIN, invoice no., date, an HSN code with a leading
+  /// zero) stays text exactly as written.
+  static List<int> _xlsxBytes(Map<String, List<List<String>>> sheets) {
+    String esc(String v) => v
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;');
+    String col(int i) {
+      var n = i + 1;
+      var s = '';
+      while (n > 0) {
+        final r = (n - 1) % 26;
+        s = String.fromCharCode(65 + r) + s;
+        n = (n - 1) ~/ 26;
+      }
+      return s;
     }
 
-    String fmtDate(DateTime dt) =>
-        '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+    final number = RegExp(r'^-?(0|[1-9]\d*)(\.\d+)?$');
+    const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+    const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const rel =
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+    final names = sheets.keys.toList();
+    final zip = Archive();
+    void add(String path, String xml) => zip.addFile(
+        ArchiveFile.bytes(path, dart_convert.utf8.encode(head + xml)));
 
-    final totalTax = rows.fold<double>(0, (s, t) => s + t.taxAmount);
-    final totalSub = rows.fold<double>(0, (s, t) => s + t.subtotal);
-    final totalVal = rows.fold<double>(0, (s, t) => s + t.total);
+    add(
+      '[Content_Types].xml',
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+          '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+          '${[for (var i = 0; i < names.length; i++) '<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'].join()}'
+          '</Types>',
+    );
+    add(
+      '_rels/.rels',
+      '<Relationships xmlns="$pkg">'
+          '<Relationship Id="rId1" Type="$rel/officeDocument" Target="xl/workbook.xml"/>'
+          '</Relationships>',
+    );
+    add(
+      'xl/workbook.xml',
+      '<workbook xmlns="$main" xmlns:r="$rel"><sheets>'
+          '${[for (var i = 0; i < names.length; i++) '<sheet name="${esc(names[i])}" sheetId="${i + 1}" r:id="rId${i + 1}"/>'].join()}'
+          '</sheets></workbook>',
+    );
+    add(
+      'xl/_rels/workbook.xml.rels',
+      '<Relationships xmlns="$pkg">'
+          '${[for (var i = 0; i < names.length; i++) '<Relationship Id="rId${i + 1}" Type="$rel/worksheet" Target="worksheets/sheet${i + 1}.xml"/>'].join()}'
+          '<Relationship Id="rId${names.length + 1}" Type="$rel/styles" Target="styles.xml"/>'
+          '</Relationships>',
+    );
+    add(
+      'xl/styles.xml',
+      '<styleSheet xmlns="$main">'
+          '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+          '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+          '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+          '<fill><patternFill patternType="gray125"/></fill></fills>'
+          '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+          '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+          '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+          '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+          '</styleSheet>',
+    );
+    for (var i = 0; i < names.length; i++) {
+      final rows = sheets[names[i]]!;
+      final width = rows.fold<int>(0, (m, r) => r.length > m ? r.length : m);
+      final b = StringBuffer()
+        ..write('<worksheet xmlns="$main"><sheetViews><sheetView workbookViewId="0">')
+        ..write('<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>')
+        ..write('</sheetView></sheetViews>');
+      if (width > 0) {
+        b.write('<cols><col min="1" max="$width" width="18" customWidth="1"/></cols>');
+      }
+      b.write('<sheetData>');
+      for (var r = 0; r < rows.length; r++) {
+        b.write('<row r="${r + 1}">');
+        for (var c = 0; c < rows[r].length; c++) {
+          final v = rows[r][c];
+          if (v.isEmpty) continue;
+          final ref = '${col(c)}${r + 1}';
+          final style = r == 0 ? ' s="1"' : '';
+          if (r > 0 && number.hasMatch(v)) {
+            b.write('<c r="$ref"$style><v>$v</v></c>');
+          } else {
+            b.write(
+              '<c r="$ref" t="inlineStr"$style><is><t xml:space="preserve">'
+              '${esc(v)}</t></is></c>',
+            );
+          }
+        }
+        b.write('</row>');
+      }
+      b.write('</sheetData></worksheet>');
+      add('xl/worksheets/sheet${i + 1}.xml', b.toString());
+    }
+    return ZipEncoder().encodeBytes(zip);
+  }
 
-    Widget cell(String s, int flex, {TextAlign align = TextAlign.left, bool head = false}) =>
+  /// Amounts without trailing zeros (1734.5, 86.73), as in the B2BINV sheet.
+  static String _gstNum(double v) {
+    final s = v.toStringAsFixed(2);
+    final t = s.contains('.')
+        ? s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '')
+        : s;
+    return t == '-0' ? '0' : t;
+  }
+
+  static const _gstCsvMonths = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  static String _gstDate(DateTime t) =>
+      '${t.day.toString().padLeft(2, '0')}-${_gstCsvMonths[t.month - 1]}-'
+      '${(t.year % 100).toString().padLeft(2, '0')}';
+
+  static String _formatRate(double r) =>
+      r == r.roundToDouble() ? r.toStringAsFixed(0) : r.toStringAsFixed(2);
+
+  /// Place of supply is not recorded per bill, so it is taken from the state
+  /// code at the start of the store GSTIN.
+  String _storePlaceOfSupply() {
+    final g = _storeGstin.trim();
+    return g.length >= 2 ? g.substring(0, 2) : '';
+  }
+
+
+  /// The period the GST page is showing — the export covers exactly what is
+  /// on screen, so the file and the page can never disagree.
+  (DateTime, DateTime, String) _gstExportRange() => _gstRangeFor(_gstPeriod);
+
+  /// The month's GST sales, in the B2BINV layout the accountant reads.
+  ///
+  /// One row per bill: this app bills at a single store-wide rate, so a bill
+  /// never splits across slabs the way the Windows per-line rates can. Bills
+  /// raised with the GST switch off are left out — they were never GST bills.
+  /// Nothing here recomputes tax: every figure is the one stored on the sale.
+  String? _gstSalesCsv() {
+    final rows = _gstTx
+        .where((t) => t.gstBilled && t.taxAmount.abs() >= 0.005)
+        .toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    if (rows.isEmpty) return null;
+    final pos = _storePlaceOfSupply();
+    final rate = double.tryParse(_taxRateDisplay) ?? 0;
+    final b = StringBuffer();
+    b.writeln(
+      'GST,NAME,INV_NO,INV_DATE,NET_AMT,POS,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
+      'TAX_AMT,IGST,CGST,SGST',
+    );
+    for (final t in rows) {
+      final taxable = t.subtotal - t.discountAmount;
+      final tax = t.taxAmount;
+      b.writeln(
+        ',${_csvCell(t.customerName ?? '')},${_csvCell(billNo(t))},'
+        '${_gstDate(t.createdAt)},${_gstNum(t.total)},${_csvCell(pos)},N,,Regular,,'
+        '${_formatRate(rate)},${_gstNum(taxable)},${_gstNum(tax)},0,'
+        '${_gstNum(tax / 2)},${_gstNum(tax / 2)}',
+      );
+    }
+    return b.toString();
+  }
+
+  /// The month's purchases, in the same B2BINV layout as the sales report.
+  ///
+  /// Built from the dealer purchase ledger, so it matches what Reports →
+  /// Dealers shows. A line marked "not in GST report" is left out. The
+  /// taxable value is the one typed from the supplier's invoice when there
+  /// was one, else derived from the GST-inclusive amount — the same rule the
+  /// purchase register on screen uses.
+  Future<String?> _gstPurchaseCsv(DateTime from, DateTime to) async {
+    final all = _gstPurchases.isNotEmpty
+        ? _gstPurchases
+        : await LocalDbService.getDealerPurchasesBetween(from, to);
+    final rows = all.where((p) => p.inGstReport).toList()
+      ..sort((a, b) => a.purchaseDate.compareTo(b.purchaseDate));
+    if (rows.isEmpty) return null;
+    // This app does not record a dealer's GSTIN, so GST and SUPPLIER_STATE
+    // are left blank and the tax is split CGST/SGST. An inter-state purchase
+    // has to be moved to IGST by hand until dealers carry a GSTIN.
+    final b = StringBuffer();
+    b.writeln(
+      'GST,NAME,INV_NO,INV_DATE,NET_AMT,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
+      'TAX_AMT,IGST,CGST,SGST,SUPPLIER_STATE',
+    );
+    for (final p in rows) {
+      final taxable = p.taxableValue > 0
+          ? p.taxableValue
+          : p.amount / (1 + p.taxPercent / 100);
+      final tax = p.amount - taxable;
+      b.writeln(
+        ',${_csvCell(p.dealerName)},${_csvCell(p.invoiceNo)},'
+        '${_gstDate(p.purchaseDate)},${_gstNum(p.amount)},N,,Regular,,'
+        '${_formatRate(p.taxPercent)},${_gstNum(taxable)},${_gstNum(tax)},0,'
+        '${_gstNum(tax / 2)},${_gstNum(tax / 2)},',
+      );
+    }
+    return b.toString();
+  }
+
+  /// One box of toggles: tick what is wanted, and it all goes into a single
+  /// "<Month> GST Report.zip" — the bill PDFs in a folder of their own, and
+  /// an Excel file for each report beside them. Mirrors the Windows export so
+  /// both tills hand the accountant the same bundle.
+  Future<void> _showGstExportDialog() async {
+    final options = <(String, IconData, String)>[
+      ('zip', Icons.folder_zip_outlined, 'Bill PDFs (ZIP)'),
+      ('csv', Icons.table_chart_outlined, 'Sales report'),
+      ('purchase', Icons.local_shipping_outlined, 'Purchase report'),
+    ];
+    final on = {'zip': true, 'csv': true, 'purchase': true};
+    final (from, to, periodLabel) = _gstExportRange();
+    final baseName = '$periodLabel $_taxLabel Report';
+
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(builder: (dialogCtx, setLocal) {
+        final count = on.values.where((v) => v).length;
+        return Dialog(
+          backgroundColor: Colors.white,
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          child: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 2),
+                  child: Text('Export $_taxLabel record',
+                      style: GoogleFonts.manrope(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textDark)),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                  child: Text(periodLabel,
+                      style: GoogleFonts.inter(
+                          fontSize: 12.5, color: AppColors.textMuted)),
+                ),
+                for (final (key, icon, label) in options)
+                  InkWell(
+                    onTap: () => setLocal(() => on[key] = !on[key]!),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 20, vertical: 8),
+                      child: Row(children: [
+                        Icon(icon, size: 17, color: AppColors.textMuted),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(label,
+                              style: GoogleFonts.inter(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: AppColors.textDark)),
+                        ),
+                        Transform.scale(
+                          scale: 0.75,
+                          child: Switch(
+                            value: on[key]!,
+                            onChanged: (v) => setLocal(() => on[key] = v),
+                            activeTrackColor: AppColors.primary,
+                            activeThumbColor: Colors.white,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
+                  child: Row(children: [
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialogCtx, false),
+                      child: Text('Cancel',
+                          style: GoogleFonts.inter(
+                              fontSize: 13, color: AppColors.textMuted)),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      onPressed: count == 0
+                          ? null
+                          : () => Navigator.pop(dialogCtx, true),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        disabledBackgroundColor: AppColors.border,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 14),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(9)),
+                      ),
+                      child: Text(
+                          count == 1 ? 'Export 1 file' : 'Export $count files',
+                          style: GoogleFonts.inter(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white)),
+                    ),
+                  ]),
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
+    );
+    if (!mounted || go != true) return;
+
+    final path = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export $_taxLabel record',
+      fileName: '$baseName.zip',
+    );
+    if (path == null || !mounted) return;
+
+    final bundle = Archive();
+    // Each part reports its own "nothing in this period" and adds nothing,
+    // so the bundle holds whatever had something to export.
+    final missing = <String>[];
+
+    if (on['zip']!) {
+      final bills = _gstTx
+          .where((t) => t.gstBilled && t.taxAmount.abs() >= 0.005)
+          .toList();
+      var written = 0;
+      for (final t in bills) {
+        try {
+          final bytes = await ReceiptPrinter.buildPdf(
+            t,
+            storeName: _storeName, storeAddress: _storeAddress,
+            storePhone: _storePhone, storeEmail: _storeEmail,
+            storeGstin: _storeGstin, receiptFooter: _receiptFooter,
+            taxLabel: _taxLabel, taxRate: _taxRateDisplay,
+            currencySymbol: _currencySymbol, paperSize: _paperSize,
+            orientation: _printOrientation, layout: _invoiceLayout,
+            storeTerms: _storeTerms, logoPath: _logoPath,
+            storeUpiId: _storeUpiId,
+          );
+          // A "/" in an invoice number is a folder separator inside a zip,
+          // so INV/26-27/0042 would nest three levels deep.
+          final safe = _pathSafe(billNo(t)).replaceAll('/', '-');
+          bundle.addFile(
+              ArchiveFile.bytes('$periodLabel Bills/$safe.pdf', bytes));
+          written++;
+        } catch (_) {
+          // One unprintable bill must not lose the rest of the bundle.
+        }
+      }
+      if (written == 0) missing.add('bills');
+    }
+    if (!mounted) return;
+
+    final sheets = <String, String>{};
+    if (on['csv']!) {
+      final csv = _gstSalesCsv();
+      if (csv == null) {
+        missing.add('sales report');
+      } else {
+        sheets['Sales'] = csv;
+      }
+    }
+    if (on['purchase']!) {
+      final csv = await _gstPurchaseCsv(from, to);
+      if (csv == null) {
+        missing.add('purchase report');
+      } else {
+        sheets['Purchase'] = csv;
+      }
+    }
+    if (!mounted) return;
+
+    for (final e in sheets.entries) {
+      bundle.addFile(ArchiveFile.bytes(
+        '$periodLabel ${e.key} Report.xlsx',
+        _xlsxBytes({e.key: _parseCsv(e.value)}),
+      ));
+    }
+    if (bundle.isEmpty) {
+      _showToast('Nothing to export for $periodLabel', isError: true);
+      return;
+    }
+    final withExt = path.toLowerCase().endsWith('.zip') ? path : '$path.zip';
+    try {
+      await File(withExt).writeAsBytes(ZipEncoder().encodeBytes(bundle));
+      if (!mounted) return;
+      _showToast(
+        missing.isEmpty
+            ? 'Saved $withExt'
+            : 'Saved $withExt — no ${missing.join(', ')} in this period',
+        isError: missing.isNotEmpty,
+      );
+    } catch (e) {
+      if (mounted) _showToast('Could not save: $e', isError: true);
+    }
+  }
+
+  // ── GST page ────────────────────────────────────────────────────────────
+  // Read-only, and laid out to match the Windows app so both tills show the
+  // shop the same figures. Nothing here recomputes tax: the taxable value and
+  // the tax are the ones stored on the sale, and CGST/SGST are simply half of
+  // that tax each. The rate shown is derived back from those two, so a
+  // rounded-off bill honestly reads 4.96% rather than a tidy 5%.
+
+  /// The period the GST page is showing, with its label.
+  (DateTime, DateTime, String) _gstRangeFor(String period) {
+    const full = [
+      'January', 'February', 'March', 'April', 'May', 'June', 'July',
+      'August', 'September', 'October', 'November', 'December',
+    ];
+    final now = DateTime.now();
+    if (period == 'last') {
+      final from = DateTime(now.year, now.month - 1, 1);
+      final to = DateTime(now.year, now.month, 0, 23, 59, 59);
+      return (from, to, '${full[from.month - 1]} ${from.year}');
+    }
+    if (period == 'custom' && _gstCustomRange != null) {
+      final r = _gstCustomRange!;
+      final to = DateTime(r.end.year, r.end.month, r.end.day, 23, 59, 59);
+      String d(DateTime t) => '${t.day} ${full[t.month - 1].substring(0, 3)}';
+      return (r.start, to, '${d(r.start)} – ${d(r.end)} ${r.end.year}');
+    }
+    final from = DateTime(now.year, now.month, 1);
+    final to = DateTime(now.year, now.month + 1, 0, 23, 59, 59);
+    return (from, to, '${full[now.month - 1]} ${now.year} (to date)');
+  }
+
+  /// Loads the sales and purchases for the selected period.
+  Future<void> _loadGstPeriod() async {
+    final (from, to, _) = _gstRangeFor(_gstPeriod);
+    if (mounted) setState(() => _gstLoading = true);
+    final tx = await LocalDbService.getTransactionsForRange(from, to);
+    final purchases = await LocalDbService.getDealerPurchasesBetween(from, to);
+    if (!mounted) return;
+    setState(() {
+      _gstTx = tx;
+      _gstPurchases = purchases;
+      _gstLoading = false;
+    });
+  }
+
+  /// The bills that belong in the GST return: raised under GST, and carrying
+  /// tax. A return or exchange keeps its sign, so a refund reduces the month.
+  List<TransactionRecord> get _gstSalesRows {
+    final q = _gstSearch.trim().toLowerCase();
+    final rows = _gstTx
+        .where((t) => t.gstBilled && t.taxAmount.abs() >= 0.005)
+        .where((t) => q.isEmpty
+            || billNo(t).toLowerCase().contains(q)
+            || (t.customerName ?? '').toLowerCase().contains(q))
+        .toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return rows;
+  }
+
+  List<DealerPurchase> get _gstPurchaseRows {
+    final q = _gstSearch.trim().toLowerCase();
+    final rows = _gstPurchases
+        .where((p) => p.inGstReport)
+        .where((p) => q.isEmpty
+            || p.invoiceNo.toLowerCase().contains(q)
+            || p.dealerName.toLowerCase().contains(q))
+        .toList()
+      ..sort((a, b) => b.purchaseDate.compareTo(a.purchaseDate));
+    return rows;
+  }
+
+  /// (taxable, tax) for a sale — both stored on the bill, never recomputed.
+  (double, double) _gstSaleParts(TransactionRecord t) =>
+      (t.subtotal - t.discountAmount, t.taxAmount);
+
+  /// (taxable, tax) for a purchase: the figure typed from the supplier's
+  /// invoice when there was one, else derived from the GST-inclusive amount.
+  (double, double) _gstPurchaseParts(DealerPurchase p) {
+    final taxable = p.taxableValue > 0
+        ? p.taxableValue
+        : p.amount / (1 + p.taxPercent / 100);
+    return (taxable, p.amount - taxable);
+  }
+
+  /// True when a printer's name reads like an 80mm receipt printer, so the
+  /// dialog can switch to Thermal on its own. Ported from the Windows app.
+  bool _looksThermal(String name) {
+    final n = name.toLowerCase();
+    return n.contains('thermal') ||
+        n.contains('receipt') ||
+        n.contains('pos') ||
+        n.contains('80mm') ||
+        n.contains('58mm') ||
+        RegExp(r'\b(pos|rp|tm|xp)[-_ ]?\d').hasMatch(n) ||
+        n.contains('80');
+  }
+
+  Widget _buildGstView() {
+    final isSales = _gstTab == 'sales';
+    final (_, _, periodLabel) = _gstRangeFor(_gstPeriod);
+
+    final parts = isSales
+        ? [for (final t in _gstSalesRows) _gstSaleParts(t)]
+        : [for (final p in _gstPurchaseRows) _gstPurchaseParts(p)];
+    final totalTaxable = parts.fold<double>(0, (s, e) => s + e.$1);
+    final totalTax = parts.fold<double>(0, (s, e) => s + e.$2);
+    final count = parts.length;
+
+    String fmt(double v) => _fmtComma(v);
+
+    Widget card(IconData icon, Color tint, String value, String label) =>
+        Expanded(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Row(children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                    color: tint.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10)),
+                child: Icon(icon, size: 18, color: tint),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(value,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.manrope(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.textDark)),
+                    Text(label,
+                        style: GoogleFonts.inter(
+                            fontSize: 12, color: AppColors.textMuted)),
+                  ],
+                ),
+              ),
+            ]),
+          ),
+        );
+
+    Widget periodBtn(String key, String label, {IconData? icon}) {
+      final on = _gstPeriod == key;
+      return Padding(
+        padding: const EdgeInsets.only(left: 8),
+        child: ElevatedButton.icon(
+          onPressed: () async {
+            if (key == 'custom') {
+              final picked = await showDateRangePicker(
+                context: context,
+                firstDate: DateTime(2020),
+                lastDate: DateTime.now(),
+                initialDateRange: _gstCustomRange,
+              );
+              if (picked == null) return;
+              _gstCustomRange = picked;
+            }
+            setState(() => _gstPeriod = key);
+            _loadGstPeriod();
+          },
+          icon: icon == null
+              ? const SizedBox.shrink()
+              : Icon(icon, size: 14),
+          label: Text(label,
+              style: GoogleFonts.inter(
+                  fontSize: 12.5, fontWeight: FontWeight.w600)),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: on ? AppColors.primary : Colors.white,
+            foregroundColor: on ? Colors.white : AppColors.textDark,
+            elevation: 0,
+            side: BorderSide(color: on ? AppColors.primary : AppColors.border),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9)),
+          ),
+        ),
+      );
+    }
+
+    Widget tabBtn(String key, String label) {
+      final on = _gstTab == key;
+      return GestureDetector(
+        onTap: () => setState(() => _gstTab = key),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 9),
+          decoration: BoxDecoration(
+            color: on ? Colors.white : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            boxShadow: on
+                ? const [BoxShadow(color: Color(0x14000000), blurRadius: 6)]
+                : null,
+          ),
+          child: Text(label,
+              style: GoogleFonts.inter(
+                  fontSize: 13,
+                  fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                  color: on ? AppColors.textDark : AppColors.textMuted)),
+        ),
+      );
+    }
+
+    Widget head(String s, int flex, {TextAlign align = TextAlign.left}) =>
+        Expanded(
+          flex: flex,
+          child: Text(s,
+              textAlign: align,
+              style: GoogleFonts.inter(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.5,
+                  color: AppColors.textMuted)),
+        );
+
+    Widget cell(String s, int flex,
+            {TextAlign align = TextAlign.left, bool bold = false}) =>
         Expanded(
           flex: flex,
           child: Text(s,
@@ -13230,113 +16449,206 @@ end tell
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: GoogleFonts.inter(
-                fontSize: head ? 11 : 13,
-                fontWeight: head ? FontWeight.w700 : FontWeight.w500,
-                letterSpacing: head ? 0.5 : 0,
-                color: head ? AppColors.textMuted : AppColors.textDark,
-              )),
+                  fontSize: 13,
+                  fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+                  color: AppColors.textDark)),
         );
 
-    return Column(
-      children: [
-        Row(children: [
-          _reportSummaryCard('$_taxLabel Collected', fmtAmt(totalTax),
-              Icons.account_balance_outlined, AppColors.accent, currencyIcon: _currencySymbol),
-          const SizedBox(width: 16),
-          _reportSummaryCard('Taxable Value', fmtAmt(totalSub),
-              Icons.receipt_long_rounded, AppColors.accentBlue, currencyIcon: _currencySymbol),
-          const SizedBox(width: 16),
-          _reportSummaryCard('Invoice Value', fmtAmt(totalVal),
-              Icons.summarize_outlined, const Color(0xFFF59E0B), currencyIcon: _currencySymbol),
-          const SizedBox(width: 16),
-          _reportSummaryCard('Invoices', '${rows.length}',
-              Icons.description_outlined, const Color(0xFF8B5CF6)),
-        ]),
-        const SizedBox(height: 24),
+    String when(DateTime d) =>
+        '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}'
+        ' ${TimeOfDay.fromDateTime(d).format(context)}';
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      // ── Controls ──
+      Row(children: [
+        Text('For $periodLabel',
+            style: GoogleFonts.inter(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+                color: AppColors.textDark)),
+        const Spacer(),
         Container(
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('$_taxLabel Invoices', style: GoogleFonts.manrope(
-                    fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.textDark)),
-                Text('Bills this month that carried $_taxLabel',
-                    style: GoogleFonts.inter(
-                        fontSize: 12, fontWeight: FontWeight.w300, color: AppColors.textMuted)),
-              ]),
-            ),
-            if (rows.isNotEmpty)
-              Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                Text(fmtAmt(totalTax), style: GoogleFonts.manrope(
-                    fontSize: 16, fontWeight: FontWeight.w700, color: AppColors.textDark)),
-                Text('${rows.length} ${rows.length == 1 ? 'invoice' : 'invoices'}',
-                    style: GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted)),
-              ]),
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: AppColors.surfaceVariant,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            tabBtn('sales', 'Sales'),
+            tabBtn('purchase', 'Purchase'),
           ]),
-          const SizedBox(height: 18),
-          if (rows.isEmpty)
+        ),
+        const Spacer(),
+        periodBtn('month', 'This Month'),
+        periodBtn('last', 'Last Month'),
+        periodBtn('custom', 'Custom',
+            icon: Icons.calendar_today_outlined),
+        const SizedBox(width: 8),
+        ElevatedButton.icon(
+          onPressed: _showGstExportDialog,
+          icon: const Icon(Icons.download_rounded, size: 16),
+          label: Text('Export $_taxLabel record',
+              style: GoogleFonts.inter(
+                  fontSize: 12.5, fontWeight: FontWeight.w700)),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.primary,
+            foregroundColor: Colors.white,
+            elevation: 0,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+          ),
+        ),
+      ]),
+      const SizedBox(height: 20),
+
+      // ── Totals ──
+      Row(children: [
+        card(Icons.currency_rupee_rounded, AppColors.accentBlue,
+            fmt(totalTaxable), 'Taxable Value'),
+        const SizedBox(width: 16),
+        card(Icons.currency_rupee_rounded, AppColors.success, fmt(totalTax),
+            '$_taxLabel ${isSales ? 'Collected' : 'Paid'}'),
+        const SizedBox(width: 16),
+        card(Icons.call_split_rounded, const Color(0xFF8B5CF6),
+            fmt(totalTax / 2), 'CGST'),
+        const SizedBox(width: 16),
+        card(Icons.call_split_rounded, const Color(0xFF8B5CF6),
+            fmt(totalTax / 2), 'SGST'),
+      ]),
+      const SizedBox(height: 18),
+
+      // ── Table ──
+      Container(
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text(isSales ? 'Invoices' : 'Purchases',
+                style: GoogleFonts.manrope(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textDark)),
+            const SizedBox(width: 10),
+            Text('$count taxable',
+                style: GoogleFonts.inter(
+                    fontSize: 12.5, color: AppColors.textMuted)),
+            const Spacer(),
+            SizedBox(
+              width: 300,
+              height: 40,
+              child: TextField(
+                controller: _gstSearchCtrl,
+                onChanged: (v) => setState(() => _gstSearch = v),
+                style: GoogleFonts.inter(fontSize: 13),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search, size: 17),
+                  hintText: isSales
+                      ? 'Search invoice or customer'
+                      : 'Search bill or dealer',
+                  hintStyle: GoogleFonts.inter(
+                      fontSize: 13, color: AppColors.textMuted),
+                  filled: true,
+                  fillColor: AppColors.surfaceVariant,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none),
+                ),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 16),
+          Row(children: [
+            head('DATE', 3),
+            head('INVOICE', 3),
+            head(isSales ? 'CUSTOMER' : 'DEALER', 3),
+            head('RATE', 2, align: TextAlign.right),
+            head('TAXABLE', 3, align: TextAlign.right),
+            head('CGST', 3, align: TextAlign.right),
+            head('SGST', 3, align: TextAlign.right),
+            head('TOTAL TAX', 3, align: TextAlign.right),
+          ]),
+          const SizedBox(height: 6),
+          const Divider(height: 1, color: AppColors.border),
+          if (_gstLoading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else if (count == 0)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 48),
               child: Center(
                 child: Column(children: [
-                  Icon(Icons.receipt_long_outlined, size: 34, color: AppColors.textMuted.withValues(alpha: 0.5)),
+                  Icon(Icons.receipt_long_outlined,
+                      size: 34,
+                      color: AppColors.textMuted.withValues(alpha: 0.5)),
                   const SizedBox(height: 10),
-                  Text('No $_taxLabel invoices this month',
-                      style: GoogleFonts.inter(fontSize: 13, color: AppColors.textMuted)),
+                  Text(
+                      isSales
+                          ? 'No $_taxLabel invoices in this period'
+                          : 'No $_taxLabel purchases in this period',
+                      style: GoogleFonts.inter(
+                          fontSize: 13, color: AppColors.textMuted)),
                 ]),
               ),
             )
-          else ...[
-            Container(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              decoration: const BoxDecoration(
-                border: Border(bottom: BorderSide(color: AppColors.border)),
-              ),
-              child: Row(children: [
-                cell('INVOICE', 18, head: true),
-                cell('DATE', 18, head: true),
-                cell('CUSTOMER', 30, head: true),
-                cell('SUBTOTAL', 17, align: TextAlign.right, head: true),
-                cell(_taxLabel.toUpperCase(), 17, align: TextAlign.right, head: true),
-                cell('TOTAL', 20, align: TextAlign.right, head: true),
-              ]),
-            ),
-            for (final t in rows)
-              InkWell(
-                onTap: () => _showTransactionDetail(t),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  decoration: const BoxDecoration(
-                    border: Border(bottom: BorderSide(color: AppColors.border)),
-                  ),
+          else if (isSales)
+            for (final t in _gstSalesRows)
+              Builder(builder: (_) {
+                final (taxable, tax) = _gstSaleParts(t);
+                final rate = taxable.abs() < 0.005 ? 0.0 : tax / taxable * 100;
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
                   child: Row(children: [
-                    cell('#${billNo(t)}', 18),
-                    cell(fmtDate(t.createdAt), 18),
-                    cell((t.customerName?.isNotEmpty == true) ? t.customerName! : '—', 30),
-                    cell(fmtAmt(t.subtotal), 17, align: TextAlign.right),
-                    cell(fmtAmt(t.taxAmount), 17, align: TextAlign.right),
-                    cell(fmtAmt(t.total), 20, align: TextAlign.right),
+                    cell(when(t.createdAt), 3),
+                    cell(billNo(t), 3, bold: true),
+                    cell(
+                        (t.customerName?.isNotEmpty == true)
+                            ? t.customerName!
+                            : 'Walk In',
+                        3),
+                    cell('${rate.toStringAsFixed(rate == rate.roundToDouble() ? 0 : 2)}%',
+                        2,
+                        align: TextAlign.right),
+                    cell(fmt(taxable), 3, align: TextAlign.right),
+                    cell(fmt(tax / 2), 3, align: TextAlign.right),
+                    cell(fmt(tax / 2), 3, align: TextAlign.right),
+                    cell(fmt(tax), 3, align: TextAlign.right, bold: true),
                   ]),
-                ),
-              ),
-          ],
-        ],
+                );
+              })
+          else
+            for (final p in _gstPurchaseRows)
+              Builder(builder: (_) {
+                final (taxable, tax) = _gstPurchaseParts(p);
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  child: Row(children: [
+                    cell(when(p.purchaseDate), 3),
+                    cell(p.invoiceNo.isEmpty ? '—' : p.invoiceNo, 3,
+                        bold: true),
+                    cell(p.dealerName.isEmpty ? '—' : p.dealerName, 3),
+                    cell('${_formatRate(p.taxPercent)}%', 2,
+                        align: TextAlign.right),
+                    cell(fmt(taxable), 3, align: TextAlign.right),
+                    cell(fmt(tax / 2), 3, align: TextAlign.right),
+                    cell(fmt(tax / 2), 3, align: TextAlign.right),
+                    cell(fmt(tax), 3, align: TextAlign.right, bold: true),
+                  ]),
+                );
+              }),
+        ]),
       ),
-        ),
-      ],
-    );
+    ]);
   }
 
-  // Quotations are print/share-only documents: they never touch the sales
-  // tables or stock, so everything here builds a throwaway TransactionRecord
+
   // and hands it to the existing (approved) print/PDF pipeline as docType
   // 'Quotation'.
 
@@ -13821,7 +17133,7 @@ end tell
                 ],
               ),
               const Spacer(),
-              if (_reportView == 'Sales') ...[
+              if (_reportView == 'Sales' || _reportView == 'GST') ...[
                 _reportPeriodBtn('Today'),
                 const SizedBox(width: 6),
                 _reportPeriodBtn('This Week'),
@@ -13836,9 +17148,168 @@ end tell
           if (_reportView == 'Sales')         _buildSalesReport()
           else if (_reportView == 'Customers') _buildCustomersReport()
           else if (_reportView == 'Dealers')   _buildDealersReport()
+          else if (_reportView == 'GST')       _buildGstReport()
           else                                 _buildInventoryReport(),
         ],
       ),
+    );
+  }
+
+  // ── GST sub-view ───────────────────────────────────────────────────────────
+
+  /// Date range the GST report covers, from the same period buttons the Sales
+  /// report uses.
+  DateTimeRange _gstRange() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    switch (_reportSalesPeriod) {
+      case 'Today':
+        return DateTimeRange(start: today, end: now);
+      case 'This Week':
+        // Mon–today, matching the dashboard.
+        return DateTimeRange(
+            start: today.subtract(Duration(days: today.weekday - 1)), end: now);
+      case 'Custom':
+        final c = _customRange;
+        if (c != null) {
+          return DateTimeRange(
+              start: DateTime(c.start.year, c.start.month, c.start.day),
+              end: DateTime(c.end.year, c.end.month, c.end.day, 23, 59, 59));
+        }
+        return DateTimeRange(start: DateTime(now.year, now.month, 1), end: now);
+      default:
+        return DateTimeRange(start: DateTime(now.year, now.month, 1), end: now);
+    }
+  }
+
+  /// Input GST claimable on stock bought in the period, grouped by slab.
+  ///
+  /// The BUYING price a shop enters is GST-inclusive, so the tax is backed out
+  /// of the line amount rather than added to it:
+  ///   taxable  = amount / (1 + rate/100)
+  ///   inputGst = amount - taxable
+  /// Nothing here writes to the ledger; it only reads purchases back.
+  Widget _buildGstReport() {
+    final range = _gstRange();
+    return FutureBuilder<List<DealerPurchase>>(
+      future: LocalDbService.getDealerPurchasesBetween(range.start, range.end),
+      builder: (ctx, snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return const Padding(
+            padding: EdgeInsets.only(top: 60),
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          );
+        }
+        // Batches switched off in Bulk Add are kept out of the totals.
+        final purchases = (snap.data ?? const <DealerPurchase>[])
+            .where((p) => p.inGstReport)
+            .toList();
+
+        String fmtAmt(double v) {
+          final parts = v.toStringAsFixed(2).split('.');
+          final intPart = parts[0];
+          final buf = StringBuffer();
+          for (int i = 0; i < intPart.length; i++) {
+            if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
+            buf.write(intPart[i]);
+          }
+          return '$_currencySymbol$buf.${parts[1]}';
+        }
+
+        // slab -> (gross, taxable, tax, lines)
+        final bySlab = <double, List<double>>{};
+        for (final p in purchases) {
+          final slot = bySlab.putIfAbsent(p.taxPercent, () => [0, 0, 0, 0]);
+          // The supplier's stated taxable value when one was entered; only
+          // otherwise is it backed out of the GST-inclusive amount.
+          final taxable = p.taxableValue > 0
+              ? p.taxableValue
+              : p.amount / (1 + p.taxPercent / 100);
+          slot[0] += p.amount;
+          slot[1] += taxable;
+          slot[2] += p.amount - taxable;
+          slot[3] += 1;
+        }
+        final slabs = bySlab.keys.toList()..sort();
+        final totalGross = bySlab.values.fold<double>(0, (a, v) => a + v[0]);
+        final totalTaxable = bySlab.values.fold<double>(0, (a, v) => a + v[1]);
+        final totalTax = bySlab.values.fold<double>(0, (a, v) => a + v[2]);
+
+        Widget cell(String t, {bool head = false, TextAlign align = TextAlign.right, int flex = 2}) =>
+            Expanded(
+              flex: flex,
+              child: Text(t,
+                  textAlign: align,
+                  style: GoogleFonts.inter(
+                      fontSize: head ? 10 : 13,
+                      fontWeight: head ? FontWeight.w700 : FontWeight.w500,
+                      letterSpacing: head ? 0.8 : 0,
+                      color: head ? AppColors.textMuted : AppColors.textDark)),
+            );
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(children: [
+              _reportSummaryCard('Purchase value', fmtAmt(totalGross),
+                  Icons.inventory_2_outlined, AppColors.accentBlue),
+              const SizedBox(width: 14),
+              _reportSummaryCard('Taxable value', fmtAmt(totalTaxable),
+                  Icons.receipt_long_outlined, AppColors.primary),
+              const SizedBox(width: 14),
+              _reportSummaryCard('Input GST', fmtAmt(totalTax),
+                  Icons.percent_rounded, const Color(0xFF1AAD56)),
+            ]),
+            const SizedBox(height: 24),
+            Container(
+              decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: AppColors.border)),
+              child: Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 10),
+                  child: Row(children: [
+                    cell('GST SLAB', head: true, align: TextAlign.left),
+                    cell('LINES', head: true),
+                    cell('PURCHASE VALUE', head: true, flex: 3),
+                    cell('TAXABLE VALUE', head: true, flex: 3),
+                    cell('INPUT GST', head: true, flex: 3),
+                  ]),
+                ),
+                if (slabs.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 36),
+                    child: Text('No purchases recorded in this period',
+                        style: GoogleFonts.inter(
+                            fontSize: 13, color: AppColors.textMuted)),
+                  ),
+                for (final slab in slabs)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+                    decoration: const BoxDecoration(
+                        border: Border(top: BorderSide(color: AppColors.border))),
+                    child: Row(children: [
+                      cell('${slab.toStringAsFixed(slab % 1 == 0 ? 0 : 2)}%',
+                          align: TextAlign.left),
+                      cell('${bySlab[slab]![3].toInt()}'),
+                      cell(fmtAmt(bySlab[slab]![0]), flex: 3),
+                      cell(fmtAmt(bySlab[slab]![1]), flex: 3),
+                      cell(fmtAmt(bySlab[slab]![2]), flex: 3),
+                    ]),
+                  ),
+              ]),
+            ),
+            const SizedBox(height: 14),
+            Text(
+                'Input GST claimable on stock bought from dealers in this period. '
+                'Buying prices are treated as GST-inclusive. Purchases recorded '
+                'without a dealer do not appear here.',
+                style: GoogleFonts.inter(
+                    fontSize: 11.5, color: AppColors.textMuted)),
+          ],
+        );
+      },
     );
   }
 
@@ -13858,15 +17329,25 @@ end tell
         ? _customRangeLabel.toLowerCase()
         : isToday ? 'today' : isWeek ? 'this week' : 'this month';
 
+    // Same cost basis the dashboard's profit cards use, so a row and the
+    // card above it can never disagree.
+    final buyingPrice = {for (final p in _products) p.id: p.buyingPrice};
+
+    // Indian lakh/crore grouping, the same as _fmtComma and the Cash in Hand
+    // card — this used to group in threes and read 187,543.88 beside a
+    // 1,87,543.88 that meant the same money.
     String fmtAmt(double v) {
-      final parts = v.toStringAsFixed(2).split('.');
-      final intPart = parts[0];
-      final buf = StringBuffer();
-      for (int i = 0; i < intPart.length; i++) {
-        if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
-        buf.write(intPart[i]);
+      final neg = v < 0;
+      final parts = v.abs().toStringAsFixed(2).split('.');
+      var intPart = parts[0];
+      if (intPart.length > 3) {
+        final last3 = intPart.substring(intPart.length - 3);
+        final rest = intPart.substring(0, intPart.length - 3);
+        final grouped = rest.replaceAllMapped(
+            RegExp(r'(\d)(?=(\d{2})+$)'), (m) => '${m[1]},');
+        intPart = '$grouped,$last3';
       }
-      return '$_currencySymbol$buf.${parts[1]}';
+      return '${neg ? '-' : ''}$_currencySymbol$intPart.${parts[1]}';
     }
 
     String fmtDate(DateTime dt) {
@@ -13957,7 +17438,9 @@ end tell
                     Expanded(flex: 4, child: _dashColHeader('CUSTOMER')),
                     Expanded(flex: 2, child: _dashColHeader('ITEMS')),
                     Expanded(flex: 2, child: _dashColHeader('PAYMENT')),
-                    Expanded(flex: 2, child: _dashColHeader('TOTAL', right: true)),
+                    Expanded(flex: 3, child: _dashColHeader('PROFIT', right: true)),
+                    Expanded(flex: 3, child: _dashColHeader('TAXABLE', right: true)),
+                    Expanded(flex: 3, child: _dashColHeader('TOTAL', right: true)),
                   ]),
                 ),
                 const Divider(height: 1, color: AppColors.border),
@@ -13985,7 +17468,11 @@ end tell
                     final itemCount = isReturnRow
                         ? t.items.fold(0, (s, i) => s + i.quantity.abs())
                         : t.items.fold(0, (s, i) => s + i.quantity);
-                    final customer = (t.customerName?.isNotEmpty == true) ? t.customerName! : '—';
+                    // A bill rung up without a customer is a walk-in, which
+                    // reads better in the list than a bare dash.
+                    final customer = (t.customerName?.isNotEmpty == true)
+                        ? t.customerName!
+                        : 'WALK IN';
                     final payLabel = isReturnRow
                         ? (hasExchangeItems ? 'Exchange' : 'Refund')
                         : payLabelFor(t.paymentMethod);
@@ -14022,7 +17509,36 @@ end tell
                             Expanded(flex: 4, child: Text(customer, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.textDark), overflow: TextOverflow.ellipsis)),
                             Expanded(flex: 2, child: Text('$itemCount item${itemCount == 1 ? '' : 's'}', style: GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted))),
                             Expanded(flex: 2, child: Text(payLabel, style: GoogleFonts.inter(fontSize: 12, color: AppColors.textDark))),
-                            Expanded(flex: 2, child: Text(_fmtComma(t.total), textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textDark))),
+                            Builder(builder: (_) {
+                              final cogs = t.items.fold<double>(
+                                  0,
+                                  (sum, i) =>
+                                      sum +
+                                      (buyingPrice[i.productId] ?? 0) *
+                                          i.quantity);
+                              final rowProfit = t.total - cogs;
+                              return Expanded(
+                                flex: 3,
+                                child: Text(
+                                    '${rowProfit < 0 ? '-' : ''}${_fmtComma(rowProfit.abs())}',
+                                    textAlign: TextAlign.right,
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: rowProfit < 0
+                                            ? const Color(0xFFE5484D)
+                                            : AppColors.success)),
+                              );
+                            }),
+                            Expanded(
+                                flex: 3,
+                                child: Text(
+                                    _fmtComma(t.subtotal - t.discountAmount),
+                                    textAlign: TextAlign.right,
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        color: AppColors.textDark))),
+                            Expanded(flex: 3, child: Text(_fmtComma(t.total), textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textDark))),
                           ]),
                         ),
                       ),
@@ -14099,18 +17615,34 @@ end tell
                       child: Row(children: [
                         Expanded(flex: 5, child: Text('Item', style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
                         SizedBox(width: 40, child: Text('Qty', textAlign: TextAlign.center, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
-                        SizedBox(width: 80, child: Text('Price', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
-                        SizedBox(width: 80, child: Text('Amount', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
+                        SizedBox(width: 100, child: Text('Price', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
+                        SizedBox(width: 110, child: Text('Amount', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted))),
                       ]),
                     ),
                     const Divider(height: 1, color: AppColors.border),
                     ...t.items.map((item) => Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
                       child: Row(children: [
-                        Expanded(flex: 5, child: Text(item.productName, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.textDark))),
+                        Expanded(flex: 5, child: Text(item.productName, maxLines: 2, overflow: TextOverflow.ellipsis, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.textDark))),
                         SizedBox(width: 40, child: Text('×${item.quantity}', textAlign: TextAlign.center, style: GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted))),
-                        SizedBox(width: 80, child: Text('$_currencySymbol${item.price.toStringAsFixed(2)}', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted))),
-                        SizedBox(width: 80, child: Text('$_currencySymbol${item.total.toStringAsFixed(2)}', textAlign: TextAlign.right, style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textDark))),
+                        SizedBox(
+                            width: 100,
+                            child: Text(_fmtComma(item.price),
+                                textAlign: TextAlign.right,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.inter(
+                                    fontSize: 12, color: AppColors.textMuted))),
+                        SizedBox(
+                            width: 110,
+                            child: Text(_fmtComma(item.total),
+                                textAlign: TextAlign.right,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.inter(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.textDark))),
                       ]),
                     )),
                   ]),
@@ -14416,7 +17948,10 @@ end tell
   /// payable balance is left alone. No-op when the supplier isn't a saved
   /// dealer (e.g. a name typed before the dropdown existed) or nothing was
   /// actually bought in.
-  Future<void> _recordProductPurchase(Product product) async {
+  Future<void> _recordProductPurchase(Product product,
+      {String invoiceNo = '',
+      bool inGstReport = true,
+      double taxableValue = 0}) async {
     final name = product.supplier.trim();
     if (name.isEmpty || product.stock <= 0) return;
     final matches = _reportDealers
@@ -14446,6 +17981,13 @@ end tell
         unitCost: product.buyingPrice,
         amount: product.buyingPrice * qty,
         source: 'product',
+        invoiceNo: invoiceNo,
+        taxPercent: product.taxPercent,
+        inGstReport: inGstReport,
+        // One line per variant, so the product's share is split again by qty.
+        taxableValue: product.stock > 0
+            ? taxableValue * (qty / product.stock)
+            : taxableValue,
         purchaseDate: when,
         createdAt: DateTime.now(),
       ));
@@ -16698,7 +20240,7 @@ class _DiscountToggle extends StatefulWidget {
   final CartProvider cart;
   final String currencySymbol;
   final FocusNode focusNode;
-  const _DiscountToggle({required this.cart, required this.currencySymbol, required this.focusNode});
+  const _DiscountToggle({super.key, required this.cart, required this.currencySymbol, required this.focusNode});
   @override
   State<_DiscountToggle> createState() => _DiscountToggleState();
 }
@@ -16707,6 +20249,22 @@ class _DiscountToggleState extends State<_DiscountToggle> {
   final _ctrl = TextEditingController();
   DiscountType _type = DiscountType.percent;
   bool _showInput = false;
+
+  /// Cmd/Ctrl+D: opens the discount input, and flips between % and the
+  /// currency once it is already open. Never toggles shut — the shortcut
+  /// that opened the box should not be the one that hides it.
+  void openInput() {
+    setState(() {
+      if (!_showInput) {
+        _showInput = true;
+      } else {
+        _type = _type == DiscountType.percent
+            ? DiscountType.fixed
+            : DiscountType.percent;
+      }
+    });
+    Future.microtask(() => widget.focusNode.requestFocus());
+  }
 
   void _onTypeBtn(DiscountType type) {
     setState(() {
@@ -17152,6 +20710,57 @@ class _BarcodeTarget {
     required this.stock,
     required this.price,
   });
+}
+
+/// One line of the Bulk Add Products grid. Owns its controllers; the dialog
+/// disposes them when it closes.
+class _BulkAddRow {
+  final TextEditingController name = TextEditingController();
+  final TextEditingController variant = TextEditingController();
+  final TextEditingController sku = TextEditingController();
+  final TextEditingController hsn = TextEditingController();
+  final TextEditingController price = TextEditingController();
+  final TextEditingController stock = TextEditingController();
+  final TextEditingController buying = TextEditingController();
+  final List<_VariantDraft> extraVariants = [];
+  String category;
+  double gst;
+
+  _BulkAddRow({this.category = '', this.gst = 5});
+
+  /// Stock this row will actually create: the sum of its variants when it has
+  /// any (the VARIANT cell takes the row's own stock), else the stock cell.
+  int get totalStock {
+    final base = int.tryParse(stock.text.trim()) ?? 0;
+    if (variant.text.trim().isEmpty && extraVariants.isEmpty) return base;
+    var sum = variant.text.trim().isEmpty ? 0 : base;
+    for (final v in extraVariants) {
+      sum += int.tryParse(v.stock.text.trim()) ?? 0;
+    }
+    return sum;
+  }
+
+  /// True when nothing has been typed into the row, so an untouched draft is
+  /// not kept alive for no reason.
+  bool get isEmpty =>
+      name.text.trim().isEmpty &&
+      variant.text.trim().isEmpty &&
+      sku.text.trim().isEmpty &&
+      hsn.text.trim().isEmpty &&
+      price.text.trim().isEmpty &&
+      stock.text.trim().isEmpty &&
+      buying.text.trim().isEmpty &&
+      extraVariants.isEmpty;
+
+  void dispose() {
+    name.dispose();
+    variant.dispose();
+    sku.dispose();
+    hsn.dispose();
+    price.dispose();
+    stock.dispose();
+    buying.dispose();
+  }
 }
 
 class _VariantDraft {

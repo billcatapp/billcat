@@ -40,7 +40,7 @@ class LocalDbService {
     final dbPath = await _appSupportPath();
     return openDatabase(
       join(dbPath, 'billcat_$userId.db'),
-      version: 18,
+      version: 23,
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 4) {
           try { await db.execute('ALTER TABLE products ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
@@ -157,6 +157,30 @@ class LocalDbService {
         if (oldVersion < 18) {
           try { await db.execute(_dealerPurchasesDdl); } catch (_) {}
         }
+        if (oldVersion < 23) {
+          try {
+            await db.execute('ALTER TABLE transactions ADD COLUMN '
+                'gst_billed INTEGER NOT NULL DEFAULT 1');
+          } catch (_) {}
+        }
+        if (oldVersion < 22) {
+          // Taxable value as stated on the supplier's GST invoice.
+          try { await db.execute("ALTER TABLE dealer_purchases ADD COLUMN taxable_value REAL NOT NULL DEFAULT 0"); } catch (_) {}
+        }
+        if (oldVersion < 21) {
+          // Lets a purchase be kept out of the input-GST report.
+          try { await db.execute("ALTER TABLE dealer_purchases ADD COLUMN in_gst_report INTEGER NOT NULL DEFAULT 1"); } catch (_) {}
+        }
+        if (oldVersion < 20) {
+          // GST slab on a purchase line, for the input-GST report.
+          try { await db.execute("ALTER TABLE dealer_purchases ADD COLUMN tax_percent REAL NOT NULL DEFAULT 0"); } catch (_) {}
+        }
+        if (oldVersion < 19) {
+          // HSN/SAC on products and the supplier bill number on purchases,
+          // both filled in by Bulk Add Products.
+          try { await db.execute("ALTER TABLE products ADD COLUMN hsn TEXT NOT NULL DEFAULT ''"); } catch (_) {}
+          try { await db.execute("ALTER TABLE dealer_purchases ADD COLUMN invoice_no TEXT NOT NULL DEFAULT ''"); } catch (_) {}
+        }
       },
       onCreate: (db, _) => _createTables(db),
     );
@@ -175,6 +199,10 @@ class LocalDbService {
         unit_cost REAL NOT NULL DEFAULT 0,
         amount REAL NOT NULL DEFAULT 0,
         source TEXT NOT NULL DEFAULT 'product',
+        invoice_no TEXT NOT NULL DEFAULT '',
+        tax_percent REAL NOT NULL DEFAULT 0,
+        in_gst_report INTEGER NOT NULL DEFAULT 1,
+        taxable_value REAL NOT NULL DEFAULT 0,
         purchase_date TEXT NOT NULL,
         created_at TEXT NOT NULL,
         synced INTEGER NOT NULL DEFAULT 0
@@ -190,6 +218,7 @@ class LocalDbService {
         price REAL NOT NULL,
         buying_price REAL NOT NULL DEFAULT 0,
         tax_percent REAL NOT NULL DEFAULT 0,
+        hsn TEXT NOT NULL DEFAULT '',
         category TEXT NOT NULL,
         emoji TEXT NOT NULL,
         sku TEXT NOT NULL,
@@ -217,7 +246,8 @@ class LocalDbService {
         payment_method TEXT NOT NULL,
         created_at TEXT NOT NULL,
         synced INTEGER NOT NULL DEFAULT 0,
-        invoice_number TEXT
+        invoice_number TEXT,
+        gst_billed INTEGER NOT NULL DEFAULT 1
       )
     ''');
     await db.execute('''
@@ -281,6 +311,103 @@ class LocalDbService {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     final rng = math.Random.secure();
     return List.generate(8, (_) => chars[rng.nextInt(chars.length)]).join();
+  }
+
+  /// Series head for an ordinary sale under the `INV/<fy>/<seq>` numbering.
+  static const String invoicePrefix = 'INV';
+
+  /// The Indian financial year [on] falls in, as '26-27' for
+  /// 1 Apr 2026 - 31 Mar 2027. April opens the year, so January to March
+  /// belong to the year that started the previous April.
+  static String financialYear(DateTime on) {
+    final startYear = on.month >= 4 ? on.year : on.year - 1;
+    final from = (startYear % 100).toString().padLeft(2, '0');
+    final to = ((startYear + 1) % 100).toString().padLeft(2, '0');
+    return '$from-$to';
+  }
+
+  /// The next sequential invoice number, e.g. 'INV/26-27/0001'.
+  ///
+  /// Ported from the Windows app so both tills issue one series. The sequence
+  /// is read back from the bills already stored rather than from a stored
+  /// counter, so a bill that arrives from the cloud raises the ceiling on its
+  /// own. A deleted bill leaves a permanent gap rather than handing its
+  /// number to the next sale. Past 9999 the sequence widens to five digits
+  /// instead of wrapping back to 0001.
+  static Future<String> nextInvoiceNumber([DateTime? on]) async {
+    final when = on ?? DateTime.now();
+    final head = '$invoicePrefix/${financialYear(when)}/';
+    final database = await db;
+    final rows = await database.query(
+      'transactions',
+      columns: ['invoice_number'],
+      where: 'invoice_number LIKE ?',
+      whereArgs: ['$head%'],
+    );
+    var highest = 0;
+    for (final r in rows) {
+      final number = r['invoice_number'] as String?;
+      if (number == null) continue;
+      final seq = int.tryParse(number.substring(head.length));
+      if (seq != null && seq > highest) highest = seq;
+    }
+    // Nothing in this series yet on a till that already has history: carry on
+    // from the bills already raised this financial year instead of restarting
+    // at 0001, so an existing shop's books show no mid-year reset.
+    if (highest == 0) highest = await _billsThisFinancialYear(when);
+    return '$head${(highest + 1).toString().padLeft(4, '0')}';
+  }
+
+  /// Whether [number] belongs to the series for bills kept out of the GST
+  /// return: 'INV/' then digits only, e.g. 'INV/0001'. The GST series always
+  /// carries a financial year between two slashes, so the two never overlap.
+  static bool isNonGstInvoice(String number) =>
+      RegExp(r'^INV/\d+$').hasMatch(number);
+
+  /// The next number for a bill marked "not GST billed", e.g. 'INV/0001'.
+  ///
+  /// A series of its own, so the GST series stays gapless for the return
+  /// while these bills are still numbered in order. One continuous run, not
+  /// split by financial year. Ported from the Windows app so both tills
+  /// share the series.
+  static Future<String> nextNonGstInvoiceNumber() async {
+    final database = await db;
+    final rows = await database.query(
+      'transactions',
+      columns: ['invoice_number'],
+      where: "invoice_number LIKE 'INV/%' AND invoice_number NOT LIKE 'INV/%/%'",
+    );
+    var highest = 0;
+    for (final r in rows) {
+      final number = r['invoice_number'] as String?;
+      if (number == null || !isNonGstInvoice(number)) continue;
+      final seq = int.tryParse(number.substring('$invoicePrefix/'.length));
+      if (seq != null && seq > highest) highest = seq;
+    }
+    return '$invoicePrefix/${(highest + 1).toString().padLeft(4, '0')}';
+  }
+
+  /// How many bills were already raised in [on]'s financial year, under any
+  /// numbering. Used once, to seed the sequence on a till that is meeting the
+  /// INV series for the first time.
+  ///
+  /// Reversals are left out: a return is not itself a fresh sale invoice.
+  /// This app numbers returns 'R-<bill>', so that is the prefix skipped here;
+  /// the Windows forms are skipped too, since the cloud carries both.
+  static Future<int> _billsThisFinancialYear(DateTime on) async {
+    final startYear = on.month >= 4 ? on.year : on.year - 1;
+    final database = await db;
+    final rows = await database.rawQuery(
+      'SELECT COUNT(*) AS c FROM transactions '
+      'WHERE substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ? '
+      "AND COALESCE(invoice_number, '') NOT LIKE 'R-%' "
+      "AND COALESCE(invoice_number, '') NOT LIKE 'RTN-%' "
+      "AND COALESCE(invoice_number, '') NOT LIKE 'EXC-%' "
+      "AND COALESCE(invoice_number, '') NOT LIKE 'RTN/%' "
+      "AND COALESCE(invoice_number, '') NOT LIKE 'EXC/%'",
+      ['$startYear-04-01', '${startYear + 1}-03-31'],
+    );
+    return (rows.first['c'] as int?) ?? 0;
   }
 
   // ── Categories ────────────────────────────────────────────────────────────
@@ -802,6 +929,19 @@ class LocalDbService {
     final database = await db;
     final rows = await database.query('dealer_purchases',
         where: 'dealer_id = ?', whereArgs: [dealerId], orderBy: 'purchase_date DESC');
+    return rows.map(DealerPurchase.fromMap).toList();
+  }
+
+  /// Every purchase line in a date range, across all dealers. Feeds the
+  /// input-GST report. purchase_date is stored as an ISO-8601 string, so a
+  /// lexicographic BETWEEN over it is also a chronological one.
+  static Future<List<DealerPurchase>> getDealerPurchasesBetween(
+      DateTime from, DateTime to) async {
+    final database = await db;
+    final rows = await database.query('dealer_purchases',
+        where: 'purchase_date >= ? AND purchase_date <= ?',
+        whereArgs: [from.toIso8601String(), to.toIso8601String()],
+        orderBy: 'purchase_date DESC');
     return rows.map(DealerPurchase.fromMap).toList();
   }
 

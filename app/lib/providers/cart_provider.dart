@@ -35,7 +35,56 @@ class CartProvider extends ChangeNotifier {
   }
 
   double get taxAmount => (subtotal - discountAmount) * (taxRate / 100);
-  double get total => subtotal - discountAmount + taxAmount;
+
+  /// The exact total, to the paise. What the bill comes to before anyone
+  /// rounds it, and the figure a typed round-off is measured against.
+  double get rawTotal => subtotal - discountAmount + taxAmount;
+
+  /// Payable total: the exact figure, unless the cashier typed a lower final
+  /// amount in the cart's ROUND OFF box. This is what gets charged, saved
+  /// and split.
+  double get total => _roundApplies ? _roundedTo! : rawTotal;
+
+  /// The final amount typed in the ROUND OFF box, e.g. 1040 for a 1047.28
+  /// bill. Kept together with the total it was typed against, so it applies
+  /// to that exact bill only: adding an item or changing the discount drops
+  /// it by itself, and a stale figure can never carry into the next bill.
+  double? _roundedTo;
+  double _roundBase = 0;
+
+  bool get _roundApplies {
+    final r = _roundedTo;
+    if (r == null) return false;
+    return (_roundBase - rawTotal).abs() < 0.005 && r > 0 && r <= rawTotal;
+  }
+
+  /// The typed final amount while it applies, else null.
+  double? get roundedTo => _roundApplies ? _roundedTo : null;
+
+  /// Rounds the bill down to [amount]; null clears it. Only a figure above
+  /// zero and no more than the exact total takes effect — this knocks paise
+  /// off a bill, it never adds to one.
+  void setRoundedTotal(double? amount) {
+    _roundedTo = amount;
+    _roundBase = rawTotal;
+    notifyListeners();
+  }
+
+  /// Signed gap between the exact and payable totals, e.g. -0.28.
+  double get roundOff => total - rawTotal;
+
+  /// Every change to the cart ends in a notify. One that moved the total
+  /// away from the figure a round-off was typed against forgets that
+  /// round-off for good, so taking an item off again can never bring a
+  /// stale rounded amount back. Changes that leave the total as it was
+  /// (payment method, customer) keep it.
+  @override
+  void notifyListeners() {
+    if (_roundedTo != null && (_roundBase - rawTotal).abs() >= 0.005) {
+      _roundedTo = null;
+    }
+    super.notifyListeners();
+  }
 
   /// Total quantity of a product across all its variant lines (used by the
   /// product card badge and stock display).
@@ -103,7 +152,7 @@ class CartProvider extends ChangeNotifier {
   /// [paymentLabel] overrides the stored payment method string — used by
   /// the hybrid split to record e.g. 'hybrid:cash=500.00,upi=1500.00'.
   Future<void> checkout({String? invoiceNumber, String? transactionId,
-      String? paymentLabel}) async {
+      String? paymentLabel, bool gstBilled = true}) async {
     final record = TransactionRecord(
       id: transactionId ?? const Uuid().v4(),
       customerName: customerName.isEmpty ? null : customerName,
@@ -124,6 +173,7 @@ class CartProvider extends ChangeNotifier {
       createdAt: DateTime.now(),
       synced: false,
       invoiceNumber: invoiceNumber,
+      gstBilled: gstBilled,
     );
     await LocalDbService.insertTransaction(record);
     await ConnectivityService.instance.refreshUnsyncedCount();

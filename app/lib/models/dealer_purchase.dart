@@ -14,6 +14,16 @@ class DealerPurchase {
   final double unitCost;
   final double amount; // qty * unitCost at the time of purchase
   final String source; // 'product' = entered via Add Product, 'manual' = Record Purchase
+  final String invoiceNo; // supplier's bill number, when it was entered
+  /// GST slab of the product as it stood when this was bought. Copied in, like
+  /// unitCost, so the input-GST report stays correct after a reprice.
+  final double taxPercent;
+  /// Whether this line counts toward the input-GST report. False hides it
+  /// there without discarding taxPercent, so it can be counted again later.
+  final bool inGstReport;
+  /// This line's share of the taxable value typed from the supplier's GST
+  /// invoice. 0 means none was entered, and the report derives one instead.
+  final double taxableValue;
   final DateTime purchaseDate;
   final DateTime createdAt;
   final bool synced;
@@ -28,6 +38,10 @@ class DealerPurchase {
     this.unitCost = 0,
     required this.amount,
     this.source = 'product',
+    this.invoiceNo = '',
+    this.taxPercent = 0,
+    this.inGstReport = true,
+    this.taxableValue = 0,
     required this.purchaseDate,
     required this.createdAt,
     this.synced = false,
@@ -43,6 +57,10 @@ class DealerPurchase {
         'unit_cost': unitCost,
         'amount': amount,
         'source': source,
+        'invoice_no': invoiceNo,
+        'tax_percent': taxPercent,
+        'in_gst_report': inGstReport ? 1 : 0,
+        'taxable_value': taxableValue,
         'purchase_date': purchaseDate.toIso8601String(),
         'created_at': createdAt.toIso8601String(),
         'synced': synced ? 1 : 0,
@@ -58,6 +76,11 @@ class DealerPurchase {
         unitCost: (m['unit_cost'] as num?)?.toDouble() ?? 0,
         amount: (m['amount'] as num?)?.toDouble() ?? 0,
         source: (m['source'] as String?) ?? 'product',
+        invoiceNo: (m['invoice_no'] as String?) ?? '',
+        taxPercent: (m['tax_percent'] as num?)?.toDouble() ?? 0,
+        // Absent or null means an older row, which always counted.
+        inGstReport: (m['in_gst_report'] as num?)?.toInt() != 0,
+        taxableValue: (m['taxable_value'] as num?)?.toDouble() ?? 0,
         purchaseDate: DateTime.parse(m['purchase_date'] as String),
         createdAt: DateTime.parse(m['created_at'] as String),
         synced: (m['synced'] as int? ?? 0) == 1,
