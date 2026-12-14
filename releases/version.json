@@ -1,8 +1,8 @@
 {
-  "version": "1.1.13",
-  "build": 58,
-  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.13/BillCat-1.1.13.zip",
-  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.13/BillCat-1.1.13.dmg",
-  "release_notes": "Bulk add dealer purchases, GST bill switch and GST report export, keyboard shortcuts, printer settings with live status, round off, sales report with profit and taxable columns, redesigned settings and profile pages, INV series invoice numbers",
+  "version": "1.1.14",
+  "build": 59,
+  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.14/BillCat-1.1.14.zip",
+  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.14/BillCat-1.1.14.dmg",
+  "release_notes": "Discount is now edited in place: a pencil beside DISCOUNT opens the percent and rupee toggle and you type the figure straight onto the line",
   "mandatory": false
 }

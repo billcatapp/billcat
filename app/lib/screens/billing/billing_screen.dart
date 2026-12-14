@@ -3418,43 +3418,16 @@ class _BillingScreenState extends State<BillingScreen> {
         children: [
           _summaryRow('SUBTOTAL', cart.subtotal),
           const SizedBox(height: 10),
-          // Discount row
-          Row(
-            children: [
-              SizedBox(
-                width: 78,
-                child: Text('DISCOUNT',
-                    style: GoogleFonts.inter(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w500,
-                        color: AppColors.textMuted,
-                        letterSpacing: 1.5)),
-              ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: _DiscountToggle(
-                    key: _discountToggleKey,
-                    cart: cart,
-                    currencySymbol: _currencySymbol,
-                    focusNode: _discountFocus),
-              ),
-              const SizedBox(width: 8),
-              // Takes what is left rather than sitting after a Spacer: with
-              // the input and APPLY open, a fixed Spacer pushed this past the
-              // edge of the card.
-              Expanded(
-                child: Text(
-                    '-${_fmtComma(cart.discountAmount)}',
-                    textAlign: TextAlign.right,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: GoogleFonts.inter(
-                        fontSize: 13,
-                        color: AppColors.success,
-                        fontWeight: FontWeight.w700)),
-              ),
-            ],
-          ),
+          // Discount row. The whole block (label, %/currency pills, figure and
+          // the input that drops below them) lives in _DiscountToggle: the
+          // input needs the card's full width, which it can only take if it
+          // is laid out under the row rather than inside it.
+          _DiscountToggle(
+              key: _discountToggleKey,
+              cart: cart,
+              currencySymbol: _currencySymbol,
+              focusNode: _discountFocus,
+              fmt: _fmtComma),
           const SizedBox(height: 10),
           if (cart.taxAmount > 0) ...[
             _summaryRow('TAX ($_taxLabel $_taxRateDisplay%)', cart.taxAmount),
@@ -20240,7 +20213,10 @@ class _DiscountToggle extends StatefulWidget {
   final CartProvider cart;
   final String currencySymbol;
   final FocusNode focusNode;
-  const _DiscountToggle({super.key, required this.cart, required this.currencySymbol, required this.focusNode});
+  /// The cart card's own money formatter, so the figure here is grouped the
+  /// same way as every other line in the summary.
+  final String Function(double) fmt;
+  const _DiscountToggle({super.key, required this.cart, required this.currencySymbol, required this.focusNode, required this.fmt});
   @override
   State<_DiscountToggle> createState() => _DiscountToggleState();
 }
@@ -20249,6 +20225,25 @@ class _DiscountToggleState extends State<_DiscountToggle> {
   final _ctrl = TextEditingController();
   DiscountType _type = DiscountType.percent;
   bool _showInput = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // With no APPLY button, clicking away has to commit what was typed,
+    // otherwise the figure would silently revert to the old discount.
+    widget.focusNode.addListener(_onFocusChange);
+  }
+
+  void _onFocusChange() {
+    if (!widget.focusNode.hasFocus && _showInput) _apply();
+  }
+
+  @override
+  void dispose() {
+    widget.focusNode.removeListener(_onFocusChange);
+    _ctrl.dispose();
+    super.dispose();
+  }
 
   /// Cmd/Ctrl+D: opens the discount input, and flips between % and the
   /// currency once it is already open. Never toggles shut — the shortcut
@@ -20284,89 +20279,124 @@ class _DiscountToggleState extends State<_DiscountToggle> {
   void _apply() {
     final v = double.tryParse(_ctrl.text) ?? 0;
     widget.cart.applyDiscount(v, _type);
-    setState(() => _showInput = false);
+    if (mounted) setState(() => _showInput = false);
   }
 
   @override
   Widget build(BuildContext context) {
+    final unit =
+        _type == DiscountType.percent ? '%' : widget.currencySymbol;
+    final figureStyle = GoogleFonts.inter(
+        fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.success);
     return Row(
-      mainAxisSize: MainAxisSize.min,
       children: [
-        // %/₹ toggle
-        Container(
-          height: 28,
-          padding: const EdgeInsets.all(2),
-          decoration: BoxDecoration(
-            color: AppColors.surfaceVariant,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: AppColors.border),
+        // No fixed-width label column here: the pencil and the pills sit
+        // right against the word rather than at a shared tab stop.
+        Text('DISCOUNT',
+            style: GoogleFonts.inter(
+                fontSize: 10,
+                fontWeight: FontWeight.w500,
+                color: AppColors.textMuted,
+                letterSpacing: 1.5)),
+        const SizedBox(width: 4),
+        // Closed it is a pencil, like ROUND OFF below. Clicking it swaps in
+        // the %/currency pills and turns the figure on the right into the
+        // box you type the discount into — the Windows build's pattern.
+        if (_showInput)
+          Container(
+            height: 28,
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: AppColors.surfaceVariant,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _typeBtn('%', DiscountType.percent),
+                _typeBtn(widget.currencySymbol, DiscountType.fixed),
+              ],
+            ),
+          )
+        else
+          SizedBox(
+            width: 28,
+            height: 28,
+            child: IconButton(
+              tooltip: 'Set a discount',
+              onPressed:
+                  widget.cart.items.isEmpty ? null : () => _onTypeBtn(_type),
+              icon: const Icon(Icons.edit_outlined, size: 14),
+              color: AppColors.textMuted,
+              style: IconButton.styleFrom(
+                  minimumSize: const Size(24, 24), padding: EdgeInsets.zero),
+            ),
           ),
-          child: Row(
-            children: [
-              _typeBtn('%', DiscountType.percent),
-              _typeBtn(widget.currencySymbol, DiscountType.fixed),
-            ],
-          ),
-        ),
-        // Animated input + apply button
-        AnimatedSize(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeInOut,
-          child: _showInput
-              ? Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(width: 6),
-                    SizedBox(
-                      width: 52,
-                      height: 28,
-                      child: TextField(
-                        controller: _ctrl,
-                        focusNode: widget.focusNode,
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
-                        ],
-                        style: GoogleFonts.inter(fontSize: 12),
-                        textAlign: TextAlign.center,
-                        onSubmitted: (_) => _apply(),
-                        decoration: InputDecoration(
-                          contentPadding: EdgeInsets.zero,
-                          border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(6),
-                              borderSide: const BorderSide(color: AppColors.border)),
-                          enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(6),
-                              borderSide: const BorderSide(color: AppColors.border)),
-                          focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(6),
-                              borderSide: const BorderSide(
-                                  color: AppColors.accentBlue, width: 1.5)),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    GestureDetector(
-                      onTap: _apply,
-                      child: Container(
-                        height: 28,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: BoxDecoration(
-                          color: AppColors.accentBlue,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Center(
-                            child: Text('APPLY',
-                                style: GoogleFonts.inter(
-                                    fontSize: 10,
+        const SizedBox(width: 8),
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: _showInput
+                // The minus rides with the figure: the field grows to fit
+                // what is typed, so '-' always sits against the number
+                // instead of being pinned to the far left of the row.
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('-', style: figureStyle),
+                      ConstrainedBox(
+                        constraints:
+                            const BoxConstraints(minWidth: 18, maxWidth: 120),
+                        child: IntrinsicWidth(
+                          child: SizedBox(
+                            height: 28,
+                            child: TextField(
+                              controller: _ctrl,
+                              focusNode: widget.focusNode,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.allow(
+                                    RegExp(r'[0-9.]'))
+                              ],
+                              textAlign: TextAlign.right,
+                              textAlignVertical: TextAlignVertical.center,
+                              onSubmitted: (_) => _apply(),
+                              style: figureStyle,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                filled: false,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                contentPadding: EdgeInsets.zero,
+                                hintText: '0',
+                                hintStyle: GoogleFonts.inter(
+                                    fontSize: 13,
                                     fontWeight: FontWeight.w700,
-                                    color: Colors.white,
-                                    letterSpacing: 0.5))),
+                                    color: AppColors.textMuted
+                                        .withValues(alpha: 0.5)),
+                                suffixText: unit,
+                                suffixStyle: figureStyle,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
-                )
-              : const SizedBox.shrink(),
+                    ],
+                  )
+                : GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: widget.cart.items.isEmpty
+                        ? null
+                        : () => _onTypeBtn(_type),
+                    child: Text('-${widget.fmt(widget.cart.discountAmount)}',
+                        textAlign: TextAlign.right,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: figureStyle),
+                  ),
+          ),
         ),
       ],
     );
