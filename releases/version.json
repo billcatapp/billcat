@@ -1,8 +1,8 @@
 {
-  "version": "1.1.14",
-  "build": 59,
-  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.14/BillCat-1.1.14.zip",
-  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.14/BillCat-1.1.14.dmg",
-  "release_notes": "Discount is now edited in place: a pencil beside DISCOUNT opens the percent and rupee toggle and you type the figure straight onto the line",
+  "version": "1.1.15",
+  "build": 60,
+  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.15/BillCat-1.1.15.zip",
+  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.15/BillCat-1.1.15.dmg",
+  "release_notes": "In-app updates now install correctly: the update is unpacked in a way that keeps the app's signature intact, so it no longer fails and re-shows the update banner",
   "mandatory": false
 }

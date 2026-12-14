@@ -125,7 +125,13 @@ class UpdateService {
     onProgress(0.88);
     final extractDir = '${tmpDir.path}/extracted';
     await Directory(extractDir).create();
-    final unzip = await Process.run('/usr/bin/unzip', ['-q', zipPath, '-d', extractDir]);
+    // ditto, not unzip: unzip leaves AppleDouble sidecars (._FlutterMacOS,
+    // ._Resources, ._Versions) inside FlutterMacOS.framework, and those
+    // unsealed extra files break the code signature — macOS then refuses to
+    // open the replaced app as damaged, so the update appears to do nothing
+    // and the banner comes back. ditto restores the bundle as signed.
+    final unzip =
+        await Process.run('/usr/bin/ditto', ['-x', '-k', zipPath, extractDir]);
     if (unzip.exitCode != 0) throw UpdateCheckError('Failed to extract update.');
 
     // Find the .app inside extracted dir
