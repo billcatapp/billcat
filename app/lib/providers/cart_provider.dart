@@ -152,7 +152,8 @@ class CartProvider extends ChangeNotifier {
   /// [paymentLabel] overrides the stored payment method string — used by
   /// the hybrid split to record e.g. 'hybrid:cash=500.00,upi=1500.00'.
   Future<void> checkout({String? invoiceNumber, String? transactionId,
-      String? paymentLabel, bool gstBilled = true}) async {
+      String? paymentLabel, bool gstBilled = true,
+      String salesperson = ''}) async {
     final record = TransactionRecord(
       id: transactionId ?? const Uuid().v4(),
       customerName: customerName.isEmpty ? null : customerName,
@@ -174,6 +175,7 @@ class CartProvider extends ChangeNotifier {
       synced: false,
       invoiceNumber: invoiceNumber,
       gstBilled: gstBilled,
+      salesperson: salesperson,
     );
     await LocalDbService.insertTransaction(record);
     await ConnectivityService.instance.refreshUnsyncedCount();

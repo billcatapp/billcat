@@ -59,6 +59,11 @@ class TransactionRecord {
   /// and left out of the return. The money on the bill is unaffected.
   final bool gstBilled;
 
+  /// Who made the sale, as the counter picked them. Empty is an
+  /// unattributed ("Guest") bill — the shop simply did not credit it to
+  /// anyone. Purely a label on the sale; it changes no amount.
+  final String salesperson;
+
   const TransactionRecord({
     required this.id,
     this.customerName,
@@ -73,6 +78,7 @@ class TransactionRecord {
     this.synced = false,
     this.invoiceNumber,
     this.gstBilled = true,
+    this.salesperson = '',
   });
 
 
@@ -90,6 +96,7 @@ class TransactionRecord {
     'synced': synced ? 1 : 0,
     'invoice_number': invoiceNumber,
     'gst_billed': gstBilled ? 1 : 0,
+    'salesperson': salesperson,
   };
 
   factory TransactionRecord.fromMap(Map<String, dynamic> m) {
@@ -110,6 +117,9 @@ class TransactionRecord {
       // Absent on rows written before the column existed: those were all
       // GST bills.
       gstBilled: ((m['gst_billed'] as num?)?.toInt() ?? 1) != 0,
+      // Absent on rows written before the column existed, and on a cloud
+      // row from a project without the migration: both read as Guest.
+      salesperson: (m['salesperson'] as String?) ?? '',
     );
   }
 }

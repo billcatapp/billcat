@@ -122,6 +122,7 @@ class ConnectivityService extends ChangeNotifier {
                   // the app already displays for them.
                   : t.id.replaceAll('-', '').substring(0, 6).toUpperCase(),
               'gst_billed': t.gstBilled,
+              'salesperson': t.salesperson,
             }).toList(),
           );
           for (final t in unsyncedTx) {
@@ -333,6 +334,9 @@ class ConnectivityService extends ChangeNotifier {
                 // Null when the column is absent because add_gst_billed.sql
                 // has not been run: those bills are GST bills.
                 gstBilled: r['gst_billed'] != false,
+                // Null when the column is absent because add_salesperson.sql
+                // has not been run: those bills are unattributed.
+                salesperson: (r['salesperson'] as String?) ?? '',
                 customerName: r['customer_name'],
                 customerPhone: r['customer_phone'],
                 items: (r['items'] as List)

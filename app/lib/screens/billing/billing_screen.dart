@@ -34,6 +34,14 @@ import '../../services/receipt_printer.dart';
 import '../../services/whatsapp_service.dart' as _wa;
 import '../auth/login_screen.dart';
 
+/// Sentinel for the picker's "None" row — an empty value cannot be a
+/// PopupMenuItem value and still be distinguishable from no selection.
+const String _kNoSalesperson = '__none__';
+
+/// Action at the foot of the salesperson menu, so staff are
+/// managed where they are picked rather than buried in Settings.
+const String _kAddSalesperson = '__add__';
+
 const _defaultProducts = <Product>[];
 
 
@@ -321,6 +329,10 @@ class _BillingScreenState extends State<BillingScreen> {
 
   // Printer state
   String _selectedPrinter = 'System Default';
+  /// Who the next bill is credited to, and the names this counter can pick
+  /// from. Device-local like the printer: each machine keeps its own staff.
+  String _salesperson = '';
+  List<String> _salespeople = [];
   Printer? _activePrinter;
   String _paperSize = 'A4';
   bool _autoPrint = false;
@@ -358,6 +370,10 @@ class _BillingScreenState extends State<BillingScreen> {
 
   // Current queued invoice number
   String _queuedInvoiceNo = '';
+  /// The number the next bill will actually be given — read back from the
+  /// bills already stored, same as checkout does, so the bar shows the real
+  /// INV/<fy>/<seq> rather than the throwaway _queuedInvoiceNo.
+  String _nextInvoicePreview = '';
   String _queuedTransactionId = '';
 
   // Auto-saved invoice PDFs. Empty path = ~/Documents (the previous default).
@@ -409,6 +425,15 @@ class _BillingScreenState extends State<BillingScreen> {
   // keyboard. A scanner ends every scan with Enter, and this sheet now also
   // carries the GST bill switch, which must be set before confirming.
   bool _closeBillDialogOpen = false;
+  /// What Enter should do while one of those sheets is up — the sheet's own
+  /// Confirm, so the key and the button can never drift apart. Null when no
+  /// sheet is open.
+  VoidCallback? _dialogEnterAction;
+  /// When a digit last arrived. A scanner fires its digits and the closing
+  /// Enter in one burst, so an Enter right behind a digit is the scanner's,
+  /// not the cashier's, and is ignored.
+  DateTime? _lastDigitKeyAt;
+  static const _scannerEnterWindow = Duration(milliseconds: 200);
   Timer? _printSafetyTimer;
   bool _addingCustomProduct = false;
   final _customNameCtrl = TextEditingController();
@@ -570,6 +595,22 @@ class _BillingScreenState extends State<BillingScreen> {
       _dialCode = s['dial_code'] ?? _dialCode;
       _paperSize = s['paper_size'] ?? _paperSize;
       _selectedPrinter = s['selected_printer'] ?? _selectedPrinter;
+      // The counter's staff list and its current pick — device-local, like
+      // the printer above: the people at this till are not the people at
+      // another, so neither machine may overwrite the other's list.
+      _salesperson = s['active_salesperson'] ?? '';
+      _salespeople = (s['salespeople'] ?? '')
+          .split('|')
+          .where((x) => x.trim().isNotEmpty)
+          .toList();
+      // How wide the cart was last dragged on THIS machine — device-local,
+      // like the printer above: screens differ, so one shop's monitor must
+      // not set the panel width on another. Clamped to the same range the
+      // divider allows, so a hand-edited or stale value can't wedge the
+      // panel off-screen.
+      _rightPanelWidth =
+          (double.tryParse(s['cart_panel_width'] ?? '') ?? _rightPanelWidth)
+              .clamp(375.0, 580.0);
       // Label size falls back to the (legacy) synced value for migration; the
       // printer NAME is device-local only — never inherited from another device.
       _barcodeLabelW = double.tryParse(s['barcode_label_w'] ?? '') ?? _barcodeLabelW;
@@ -648,6 +689,17 @@ class _BillingScreenState extends State<BillingScreen> {
       _queuedInvoiceNo = '$p-$rand';
       _queuedTransactionId = txId;
     });
+    _refreshInvoicePreview();
+  }
+
+  /// Reads the next number in the live series for display only. A pure read:
+  /// nextInvoiceNumber() reserves nothing, so showing it here cannot move the
+  /// series or skip a number. The bill still takes its number at checkout.
+  Future<void> _refreshInvoicePreview() async {
+    try {
+      final next = await LocalDbService.nextInvoiceNumber();
+      if (mounted) setState(() => _nextInvoicePreview = next);
+    } catch (_) {}
   }
 
   Future<void> _restoreActivePrinter() async {
@@ -2805,6 +2857,13 @@ class _BillingScreenState extends State<BillingScreen> {
               (_rightPanelWidth - details.delta.dx).clamp(375.0, 580.0);
         });
       },
+      // Saved once the divider is let go, not on every frame of the drag:
+      // the width is then restored on the next start, so the cart keeps the
+      // size this shop set instead of snapping back to 375.
+      onHorizontalDragEnd: (_) {
+        LocalDbService.saveSettings(
+            {'cart_panel_width': _rightPanelWidth.toStringAsFixed(1)});
+      },
       child: MouseRegion(
         cursor: SystemMouseCursors.resizeColumn,
         child: Container(
@@ -3416,8 +3475,10 @@ class _BillingScreenState extends State<BillingScreen> {
       ),
       child: Column(
         children: [
+          // The four summary lines share one gap, so they read as an evenly
+          // ruled block; the wider gap is kept for the rule above the total.
           _summaryRow('SUBTOTAL', cart.subtotal),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
           // Discount row. The whole block (label, %/currency pills, figure and
           // the input that drops below them) lives in _DiscountToggle: the
           // input needs the card's full width, which it can only take if it
@@ -3428,10 +3489,10 @@ class _BillingScreenState extends State<BillingScreen> {
               currencySymbol: _currencySymbol,
               focusNode: _discountFocus,
               fmt: _fmtComma),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
           if (cart.taxAmount > 0) ...[
             _summaryRow('TAX ($_taxLabel $_taxRateDisplay%)', cart.taxAmount),
-            const SizedBox(height: 12),
+            const SizedBox(height: 6),
           ],
           // Round off: type the final amount to take the paise off a bill.
           // Nothing is rounded unless a figure is typed here.
@@ -4077,13 +4138,45 @@ class _BillingScreenState extends State<BillingScreen> {
           const SizedBox(width: 4),
           _bottomBarBtn(Icons.receipt_outlined, 'LAST RECEIPT'),
           const Spacer(),
-          Text(
-              'INV: #${_queuedTransactionId.length >= 6 ? _queuedTransactionId.replaceAll('-', '').substring(0, 6).toUpperCase() : '------'}  •  SESSION: ${TimeOfDay.now().format(context)}  •  ${_sessionUserLabel()}',
+          // The number this bill will actually be given, beside the
+          // salesperson it will be credited to — the two facts about the
+          // bill in hand, read together.
+          if (_nextInvoicePreview.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.receipt_long_outlined,
+                      size: 13,
+                      color: AppColors.textMuted.withValues(alpha: 0.9)),
+                  const SizedBox(width: 5),
+                  Text.rich(
+                    TextSpan(children: [
+                      const TextSpan(text: 'Invoice : '),
+                      TextSpan(
+                          text: _nextInvoicePreview,
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                    ]),
+                    style: GoogleFonts.inter(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w400,
+                        color: AppColors.textMuted.withValues(alpha: 0.95),
+                        letterSpacing: 0.5),
+                  ),
+                ],
+              ),
+            ),
+          Text('SESSION: ${TimeOfDay.now().format(context)}  •',
               style: GoogleFonts.inter(
                   fontSize: 10,
                   fontWeight: FontWeight.w300,
                   color: AppColors.textMuted.withValues(alpha: 0.7),
                   letterSpacing: 0.5)),
+          // Last on the bar, where the account name used to sit: who is
+          // selling says more about the till than who is logged in, and the
+          // name is shown once here rather than twice.
+          _salespersonPicker(),
         ],
       ),
     );
@@ -8640,10 +8733,43 @@ class _BillingScreenState extends State<BillingScreen> {
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => CallbackShortcuts(
-          // Enter is swallowed outright here. A barcode scanner ends every
-          // scan with it, and whatever happens to hold focus must never be
-          // able to print and close the bill on that keystroke.
+        builder: (ctx, setLocal) {
+          // One path to printing, shared by the button and by Enter, so the
+          // two can never drift apart.
+          void doPrintConfirm() {
+            final txId = _queuedTransactionId.isNotEmpty
+                ? _queuedTransactionId
+                : Uuid().v4();
+            final snapshot = _snapshotCart(cart, transactionId: txId);
+            // Remember the choices so the dialog reopens the same way
+            _lastPrintDocType = docType;
+            _lastPrintToPrinter = sendToPrinter;
+            _lastPrintWhatsApp = sendWhatsApp;
+            LocalDbService.saveSettings({
+              'print_doc_type': docType,
+              'print_to_printer': sendToPrinter ? '1' : '0',
+              'print_via_whatsapp': sendWhatsApp ? '1' : '0',
+            });
+            Navigator.pop(ctx);
+            if (sendToPrinter) {
+              _printCurrentBill(cart, docType: docType, toPrinter: true);
+            }
+            if (sendWhatsApp) {
+              _sendInvoiceViaWhatsApp(snapshot, phoneCtrl.text.trim(),
+                  docType: docType);
+            }
+          }
+
+          // Enter runs the same function, from _handleHardwareKey, which is
+          // the only place that can tell the cashier's Enter from the
+          // scanner's. Re-pointed each rebuild so it carries the current
+          // switches.
+          _dialogEnterAction = doPrintConfirm;
+
+          return CallbackShortcuts(
+          // Enter never acts from inside the dialog: it is handled once, in
+          // _handleHardwareKey, so a scanner's Enter can be refused. Binding
+          // it to nothing here keeps a focused control from firing it twice.
           bindings: {
             const SingleActivator(LogicalKeyboardKey.enter): () {},
             const SingleActivator(LogicalKeyboardKey.numpadEnter): () {},
@@ -8810,22 +8936,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   // and close the bill on that stray keystroke.
                   Expanded(child: ExcludeFocus(child: ElevatedButton.icon(
                     onPressed: () {
-                      final txId = _queuedTransactionId.isNotEmpty ? _queuedTransactionId : Uuid().v4();
-                      final snapshot = _snapshotCart(cart, transactionId: txId);
-                      // Remember the choices so the dialog reopens the same way
-                      _lastPrintDocType = docType;
-                      _lastPrintToPrinter = sendToPrinter;
-                      _lastPrintWhatsApp = sendWhatsApp;
-                      LocalDbService.saveSettings({
-                        'print_doc_type': docType,
-                        'print_to_printer': sendToPrinter ? '1' : '0',
-                        'print_via_whatsapp': sendWhatsApp ? '1' : '0',
-                      });
-                      Navigator.pop(ctx);
-                      if (sendToPrinter) _printCurrentBill(cart, docType: docType, toPrinter: true);
-                      if (sendWhatsApp) {
-                        _sendInvoiceViaWhatsApp(snapshot, phoneCtrl.text.trim(), docType: docType);
-                      }
+                      doPrintConfirm();
                     },
                     icon: sendToPrinter ? const Icon(Icons.print_rounded, size: 15) : const SizedBox.shrink(),
                     label: Text(sendToPrinter ? 'Print' : 'Confirm',
@@ -8843,9 +8954,13 @@ class _BillingScreenState extends State<BillingScreen> {
             ),
           ),
         ),
-        ),
+        );
+        },
       ),
-    ).whenComplete(() => _printBillDialogOpen = false);
+    ).whenComplete(() {
+      _printBillDialogOpen = false;
+      _dialogEnterAction = null;
+    });
   }
 
   /// Opens the inline Custom Product row in the cart and puts the cursor in
@@ -8885,6 +9000,8 @@ class _BillingScreenState extends State<BillingScreen> {
         invoiceNumber: invNum,
         transactionId: txId,
         gstBilled: gstBilled,
+        // Whoever the counter has picked; '' credits the bill to nobody.
+        salesperson: _salesperson,
         paymentLabel: _hybridPaymentLabel(cart) ??
             // Part-paid bills: note what was actually collected so the Cash vs
             // Bank box doesn't count the unpaid half as notes in the drawer.
@@ -9339,6 +9456,11 @@ class _BillingScreenState extends State<BillingScreen> {
                 gstBilled: gstBilled);
           }
 
+          // Enter runs this very function, so the key and the button stay
+          // one path. Re-pointed on each rebuild so it always carries the
+          // switches as they now stand.
+          _dialogEnterAction = doConfirm;
+
           return AlertDialog(
           shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16)),
@@ -9382,7 +9504,9 @@ class _BillingScreenState extends State<BillingScreen> {
                   contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 ),
                 onChanged: (_) => setLocal(() {}),
-                // Deliberately no onSubmitted: Enter must not close a bill.
+                // No onSubmitted: Enter is handled once, in
+                // _handleHardwareKey, so a scanner's Enter can be told from
+                // the cashier's. Submitting here too would confirm twice.
               ),
               if (credit > 0 || change > 0) ...[
                 const SizedBox(height: 10),
@@ -9513,7 +9637,10 @@ class _BillingScreenState extends State<BillingScreen> {
         );
         }
       ),
-    ).whenComplete(() => _closeBillDialogOpen = false);
+    ).whenComplete(() {
+      _closeBillDialogOpen = false;
+      _dialogEnterAction = null;
+    });
     Future.microtask(() => paidFocus.requestFocus());
   }
 
@@ -14795,11 +14922,24 @@ end tell
   // Hardware keyboard handler — pure-digit sequences go silently to cart
   bool _handleHardwareKey(KeyEvent event) {
     if (event is! KeyDownEvent || !mounted) return false;
-    // Nothing may confirm the Print Bill sheet from the keyboard, whatever
-    // holds focus: a stray scanner Enter must not print and close a bill.
+    // Noted before any early return below: once a sheet is open this handler
+    // bows out early and the scanner's digits go straight into the sheet's
+    // own field, but their timing is still what tells a scan from a cashier.
+    final typed = event.character;
+    if (typed != null && RegExp(r'^\d$').hasMatch(typed)) {
+      _lastDigitKeyAt = DateTime.now();
+    }
+    // Enter confirms whichever sheet is up — handled here, not in the
+    // dialog, because focus can still be on the scan box behind it. The one
+    // Enter that is refused is the scanner's: it ends every scan with Enter,
+    // straight after its digits, and that burst must not close a bill.
     if ((_printBillDialogOpen || _closeBillDialogOpen) &&
         (event.logicalKey == LogicalKeyboardKey.enter ||
             event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+      final lastDigit = _lastDigitKeyAt;
+      final fromScanner = lastDigit != null &&
+          DateTime.now().difference(lastDigit) < _scannerEnterWindow;
+      if (!fromScanner) _dialogEnterAction?.call();
       return true;
     }
     final isCmd = HardwareKeyboard.instance.isMetaPressed ||
@@ -15031,6 +15171,248 @@ end tell
     borderRadius: BorderRadius.circular(10),
     borderSide: const BorderSide(color: Color(0xFFE5484D)),
   );
+
+  Future<void> _confirmRemoveSalesperson(String name) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: Text(
+          'Remove $name?',
+          style: GoogleFonts.manrope(fontWeight: FontWeight.w700, fontSize: 15),
+        ),
+        content: SizedBox(
+          width: 280,
+          child: Text(
+            'They will no longer appear in the salesperson list. Bills '
+            'already credited to them are unchanged.',
+            style: GoogleFonts.inter(
+              fontSize: 12.5,
+              height: 1.4,
+              color: AppColors.textMuted,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(
+              'Cancel',
+              style: GoogleFonts.inter(
+                fontSize: 12.5,
+                color: AppColors.textMuted,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              'Remove',
+              style: GoogleFonts.inter(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.error,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    _salespeople = _salespeople.where((x) => x != name).toList();
+    await LocalDbService.saveSettings({'salespeople': _salespeople.join('|')});
+    // Clear the active pick if it was the one removed, so no bill is credited
+    // to a name that no longer exists.
+    if (_salesperson == name) {
+      _salesperson = '';
+      await LocalDbService.saveSettings({'active_salesperson': ''});
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// One name, typed straight from the picker. The new name is selected on
+  /// save, since someone adding themselves mid-shift means to start billing
+  /// as themselves.
+  Future<void> _promptAddSalesperson() async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: Text(
+          'Add salesperson',
+          style: GoogleFonts.manrope(fontWeight: FontWeight.w700, fontSize: 15),
+        ),
+        content: SizedBox(
+          width: 280,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            textCapitalization: TextCapitalization.words,
+            style: GoogleFonts.inter(fontSize: 13),
+            decoration: _dlgInputDecor('Name'),
+            onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(
+              'Cancel',
+              style: GoogleFonts.inter(
+                fontSize: 12.5,
+                color: AppColors.textMuted,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: Text(
+              'Add',
+              style: GoogleFonts.inter(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.accentBlue,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    // A pipe would split one name into two when the list is read back.
+    if (name == null || name.isEmpty || name.contains('|')) return;
+    if (!_salespeople.contains(name)) {
+      _salespeople = [..._salespeople, name];
+      await LocalDbService.saveSettings({
+        'salespeople': _salespeople.join('|'),
+      });
+    }
+    _salesperson = name;
+    await LocalDbService.saveSettings({'active_salesperson': name});
+    if (mounted) setState(() {});
+  }
+
+  /// Who the next bill is credited to. Opens UPWARDS, because the control
+  /// sits on the bottom bar and a normal menu would fall off the screen.
+  Widget _salespersonPicker() {
+    final has = _salesperson.isNotEmpty;
+    return PopupMenuButton<String>(
+      tooltip: 'Salesperson',
+      position: PopupMenuPosition.over,
+      // Lifts the menu clear of the bar so it opens over the bill, not under
+      // the dock.
+      offset: const Offset(0, -12),
+      constraints: const BoxConstraints(minWidth: 180),
+      onSelected: (v) async {
+        if (v == _kAddSalesperson) {
+          await _promptAddSalesperson();
+          return;
+        }
+        setState(() => _salesperson = v == _kNoSalesperson ? '' : v);
+        await LocalDbService.saveSettings({'active_salesperson': _salesperson});
+      },
+      itemBuilder: (menuCtx) => [
+        // "Guest" is the unattributed state: the bill is simply not credited
+        // to anyone.
+        const PopupMenuItem(value: _kNoSalesperson, child: Text('Guest')),
+        ..._salespeople.map(
+          (s) => PopupMenuItem(
+            value: s,
+            child: Row(
+              children: [
+                Expanded(child: Text(s)),
+                // Its own tap target, so pressing the x removes the name
+                // rather than selecting it. The menu is closed first:
+                // confirming underneath an open popup leaves the dialog
+                // behind the menu.
+                InkWell(
+                  borderRadius: BorderRadius.circular(100),
+                  onTap: () async {
+                    Navigator.pop(menuCtx);
+                    await _confirmRemoveSalesperson(s);
+                  },
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 15,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const PopupMenuDivider(),
+        PopupMenuItem(
+          value: _kAddSalesperson,
+          child: Row(
+            children: [
+              const Icon(
+                Icons.person_add_alt_1_outlined,
+                size: 15,
+                color: AppColors.accentBlue,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Add salesperson',
+                style: GoogleFonts.inter(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.accentBlue,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.badge_outlined,
+              size: 13,
+              color: AppColors.textMuted.withValues(alpha: has ? 0.9 : 0.5),
+            ),
+            const SizedBox(width: 5),
+            // "Sales Person : Sameer >", the name as it was saved.
+            Text.rich(
+              TextSpan(
+                children: [
+                  const TextSpan(text: 'Sales Person : '),
+                  TextSpan(
+                    text: has ? _salesperson : 'Guest',
+                    style: TextStyle(
+                      fontWeight: has ? FontWeight.w600 : FontWeight.w300,
+                    ),
+                  ),
+                ],
+              ),
+              style: GoogleFonts.inter(
+                fontSize: 10,
+                fontWeight: FontWeight.w400,
+                color: AppColors.textMuted.withValues(alpha: has ? 0.95 : 0.6),
+                letterSpacing: 0.5,
+              ),
+            ),
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 15,
+              color: AppColors.textMuted.withValues(alpha: 0.7),
+            ),
+            const SizedBox(width: 10),
+          ],
+        ),
+      ),
+    );
+  }
 
   InputDecoration _dlgInputDecor(String hint) => InputDecoration(
         hintText: hint,
@@ -20303,20 +20685,28 @@ class _DiscountToggleState extends State<_DiscountToggle> {
         // the %/currency pills and turns the figure on the right into the
         // box you type the discount into — the Windows build's pattern.
         if (_showInput)
-          Container(
-            height: 28,
-            padding: const EdgeInsets.all(2),
-            decoration: BoxDecoration(
-              color: AppColors.surfaceVariant,
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _typeBtn('%', DiscountType.percent),
-                _typeBtn(widget.currencySymbol, DiscountType.fixed),
-              ],
+          // In the field's own tap group, so clicking a pill does not count
+          // as a tap outside the box. On macOS a tap outside drops the focus
+          // on pointer DOWN, which committed the discount and closed the
+          // input — taking these pills out of the tree before the click
+          // finished, so the currency one could never be chosen by mouse.
+          TapRegion(
+            groupId: EditableText,
+            child: Container(
+              height: 28,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceVariant,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _typeBtn('%', DiscountType.percent),
+                  _typeBtn(widget.currencySymbol, DiscountType.fixed),
+                ],
+              ),
             ),
           )
         else

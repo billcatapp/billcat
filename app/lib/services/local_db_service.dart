@@ -40,7 +40,7 @@ class LocalDbService {
     final dbPath = await _appSupportPath();
     return openDatabase(
       join(dbPath, 'billcat_$userId.db'),
-      version: 23,
+      version: 24,
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 4) {
           try { await db.execute('ALTER TABLE products ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
@@ -157,6 +157,14 @@ class LocalDbService {
         if (oldVersion < 18) {
           try { await db.execute(_dealerPurchasesDdl); } catch (_) {}
         }
+        if (oldVersion < 24) {
+          // Who the sale was credited to; '' on every bill made before the
+          // picker existed.
+          try {
+            await db.execute("ALTER TABLE transactions ADD COLUMN "
+                "salesperson TEXT NOT NULL DEFAULT ''");
+          } catch (_) {}
+        }
         if (oldVersion < 23) {
           try {
             await db.execute('ALTER TABLE transactions ADD COLUMN '
@@ -247,7 +255,8 @@ class LocalDbService {
         created_at TEXT NOT NULL,
         synced INTEGER NOT NULL DEFAULT 0,
         invoice_number TEXT,
-        gst_billed INTEGER NOT NULL DEFAULT 1
+        gst_billed INTEGER NOT NULL DEFAULT 1,
+        salesperson TEXT NOT NULL DEFAULT ''
       )
     ''');
     await db.execute('''
