@@ -1,8 +1,8 @@
 {
-  "version": "1.1.15",
-  "build": 60,
-  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.15/BillCat-1.1.15.zip",
-  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.15/BillCat-1.1.15.dmg",
-  "release_notes": "In-app updates now install correctly: the update is unpacked in a way that keeps the app's signature intact, so it no longer fails and re-shows the update banner",
+  "version": "1.1.16",
+  "build": 61,
+  "download_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.16/BillCat-1.1.16.zip",
+  "dmg_url": "https://github.com/billcatapp/billcat/releases/download/v1.1.16/BillCat-1.1.16.dmg",
+  "release_notes": "Salesperson on every bill, real invoice number in the status bar, and Enter confirms the payment and print sheets",
   "mandatory": false
 }
